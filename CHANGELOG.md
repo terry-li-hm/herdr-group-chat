@@ -4,6 +4,7 @@ All notable changes to this project are documented here.
 
 ### Unreleased
 
+- **Remove the Herdr plugin.** The plugin manifest, the `new-room` launcher, the `release-smoke` harness, `RELEASING.md`, the experimental `orca-group-chat` adapter, the `prototypes/pi-tui` frontend and their tests are gone from main; tag `v0.15.0` still installs them. CI now lints and checks `hc-group-chat` in their place.
 - Add the experimental `hc-group-chat` adapter for roster-driven herdr-core rooms with persistent Pi and Claude seats and local oneshot commands.
 
 - **In-room layouts close the emptied backstage workspace**: after a successful `grid`, `grid2` or `quad` placement the launcher closes `agents · group-chat` once no pane in it reports an agent; `compact` keeps it.

@@ -1,5 +1,3 @@
 __pycache__/
 .pytest_cache/
 .ruff_cache/
-prototypes/pi-tui/node_modules/
-prototypes/pi-tui/dist/

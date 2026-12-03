@@ -10,11 +10,9 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 from collections.abc import Callable
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from os import X_OK, access
 from pathlib import Path
 
 import pytest
@@ -6055,59 +6053,6 @@ def test_setup_failures_absent_or_empty_record_nothing(
     namespace["record_setup_failures"](transcript)
 
     assert transcript.read() == []
-
-
-def test_plugin_manifest_is_minimal_and_targets_herdr_0_8() -> None:
-    manifest = tomllib.loads((EFFECTOR.parent / "herdr-plugin.toml").read_text(encoding="utf-8"))
-    project = tomllib.loads((EFFECTOR.parent / "pyproject.toml").read_text(encoding="utf-8"))
-    assert manifest["min_herdr_version"] == "0.8.0"
-    assert manifest["version"] == project["project"]["version"]
-    assert [action["id"] for action in manifest["actions"]] == [
-        "new",
-        "new-astra-fable",
-        "new-astra-fable-grok-native",
-        "new-astra-fable-glm",
-        "new-classic",
-        "open",
-        "adopt-peers",
-    ]
-    new_default = manifest["actions"][0]
-    assert new_default["title"] == "New group chat"
-    assert new_default["command"] == [
-        "./new-room",
-        "--launch",
-        "--profile",
-        "astra-fable-grok-pi",
-    ]
-    astra_fable = manifest["actions"][1]
-    assert astra_fable["title"] == "New Astra + Fable chat"
-    assert astra_fable["command"] == ["./new-room", "--launch", "--profile", "astra-fable"]
-    assert astra_fable["contexts"] == ["workspace", "tab", "pane"]
-    native_grok = manifest["actions"][2]
-    assert native_grok["title"] == "New Astra + Fable + Grok native chat"
-    assert native_grok["command"] == ["./new-room", "--launch", "--profile", "astra-fable-grok"]
-    assert native_grok["contexts"] == ["workspace", "tab", "pane"]
-    astra_fable_glm = manifest["actions"][3]
-    assert astra_fable_glm["title"] == "New Astra + Fable + GLM chat"
-    assert astra_fable_glm["command"] == ["./new-room", "--launch", "--profile", "astra-fable-glm"]
-    assert astra_fable_glm["contexts"] == ["workspace", "tab", "pane"]
-    new_classic = manifest["actions"][4]
-    assert new_classic["title"] == "New classic four-agent chat"
-    assert new_classic["command"] == ["./new-room", "--launch"]
-    assert new_classic["contexts"] == ["workspace", "tab", "pane"]
-    adopt_peers = manifest["actions"][6]
-    assert adopt_peers["title"] == "Adopt stale group-chat peers"
-    assert adopt_peers["command"] == ["./new-room", "--adopt-peers"]
-    assert adopt_peers["contexts"] == ["workspace", "tab", "pane"]
-    assert [pane["id"] for pane in manifest["panes"]] == ["new-room", "room"]
-    assert all(pane["placement"] == "tab" for pane in manifest["panes"])
-    assert "events" not in manifest
-    assert "startup" not in manifest
-    commands = [item["command"] for item in (*manifest["actions"], *manifest["panes"])]
-    for command in commands:
-        target = EFFECTOR.parent / command[0]
-        assert target.is_file()
-        assert access(target, X_OK)
 
 
 class AnnealClient(FakeClient):
