@@ -429,15 +429,98 @@ def test_preflight_refuses_launch_and_every_turn(connection):
     assert not transcript.turns_dir.exists()
 
 
-def test_persistent_turn_still_returns_blocked_immediately(connection):
+def test_persistent_turn_blocked_before_send_returns_without_sending(connection):
+    roster, fake, transcript = connection
+    fake.live("fable", "blocked")
+    client = adapter.HcClient(
+        roster,
+        transcript,
+        runner=fake,
+        turn_store=transcript,
+        clock=lambda: 0,
+        sleep=lambda _: pytest.fail("pre-send blocked turn should not wait"),
+    )
+    assert client.turn("fable", PROMPT) == ("blocked", "")
+    assert not any(argv[1] == "send" for argv, _ in fake.calls)
+    assert transcript.read() == []
+    assert not transcript.turns_dir.exists()
+
+
+def test_persistent_turn_waits_through_blocked_mid_turn_until_reply(connection, monkeypatch):
     roster, fake, transcript = connection
     fake.live("fable")
     fake.on_send = lambda _argv: fake.live("fable", "blocked")
+    turn_file = transcript.turns_dir / f"{TOKEN}.md"
+    sleeps = []
+    session_reply = adapter._session_reply
+
+    def harvest(seat, token):
+        assert fake.terminals[seat.handle]["status"] == "done"
+        return session_reply(seat, token)
+
+    monkeypatch.setattr(adapter, "_session_reply", harvest)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        assert turn_file.read_text() == PROMPT
+        if len(sleeps) == 2:
+            fake.live("fable", "working")
+        elif len(sleeps) == 3:
+            _write_entry(fake.seats["fable"], ANSWER, "model-f")
+            fake.live("fable", "done")
+
     client = adapter.HcClient(
-        roster, transcript, runner=fake, sleep=lambda _: pytest.fail("blocked turn should not wait")
+        roster,
+        transcript,
+        runner=fake,
+        turn_store=transcript,
+        clock=lambda: sum(sleeps),
+        sleep=sleep,
     )
-    assert client.turn("fable", PROMPT) == ("blocked", "")
-    assert transcript.read() == []
+    assert client.turn("fable", PROMPT, timeout_ms=2000) == ("done", "my reply")
+    assert sleeps == [adapter.core.POLL_INTERVAL_S] * 3
+    [row] = transcript.read()
+    assert row["body"] == "fable shows a dialog mid-turn; the room keeps waiting"
+    assert row["sender"] == "system"
+    assert row["recipients"] == ["human"]
+    assert row["kind"] == "message"
+    assert sum(argv[1] == "send" for argv, _ in fake.calls) == 1
+    assert not turn_file.exists()
+
+
+@pytest.mark.parametrize("final_status", ["blocked", "working"])
+def test_persistent_turn_timeout_reports_only_the_last_seen_status(connection, final_status):
+    roster, fake, transcript = connection
+    fake.live("fable")
+    fake.on_send = lambda _argv: fake.live("fable", "blocked")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            fake.live("fable", final_status)
+
+    client = adapter.HcClient(
+        roster,
+        transcript,
+        runner=fake,
+        turn_store=transcript,
+        clock=lambda: sum(sleeps),
+        sleep=sleep,
+    )
+    detail = "fable turn timed out after 1050 ms"
+    if final_status == "blocked":
+        detail += "; last seen blocked, needs Terry in its pane"
+    with pytest.raises(adapter.ChatError) as caught:
+        client.turn("fable", PROMPT)
+    assert str(caught.value) == detail
+    assert sum(sleeps) == pytest.approx(1.05)
+    [row] = transcript.read()
+    assert row["body"] == "fable shows a dialog mid-turn; the room keeps waiting"
+    assert row["sender"] == "system"
+    assert row["recipients"] == ["human"]
+    assert row["kind"] == "message"
+    assert (transcript.turns_dir / f"{TOKEN}.md").read_text() == PROMPT
 
 
 @pytest.mark.parametrize("handle", ["astra", "fable"])

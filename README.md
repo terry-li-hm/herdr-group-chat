@@ -875,8 +875,9 @@ directory. The room starts all eligible seats before waiting for replies.
 A seat is ready when it is no longer working and its session contains an
 assistant reply, within its `timeout_ms`. If a startup dialog appears, the
 room reports it once and keeps waiting; if the seat is still blocked at the
-timeout, open its pane to check the dialog. By default the room sends a short
-file nudge instead of pasting the full prompt (`--inline-prompts` opts out).
+timeout, open its pane to check the dialog. The same applies to a dialog that
+appears mid-turn. By default the room sends a short file nudge instead of
+pasting the full prompt (`--inline-prompts` opts out).
 For persistent seats with
 `expect_model` set, a reply from another model is discarded. Each `preflight`
 entry is an argv list and must pass before launch or a turn. An empty list runs

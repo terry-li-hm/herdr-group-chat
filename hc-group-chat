@@ -624,12 +624,17 @@ class HcClient:
         if (token := _prompt_reply_token(prompt)) is None:
             raise ChatError("relay prompt has no reply token")
         deadline = self.clock() + timeout / 1000
+        last_status: str | None = None
+        dialog_noted = False
 
         def remaining() -> float:
             _check_cancel(cancel_event)
             left = deadline - self.clock()
             if left <= 0:
-                raise ChatError(f"{seat.handle} turn timed out after {timeout} ms")
+                detail = f"{seat.handle} turn timed out after {timeout} ms"
+                if last_status == "blocked":
+                    detail += "; last seen blocked, needs Terry in its pane"
+                raise ChatError(detail)
             return left
 
         if seat.handle in self.unavailable:
@@ -652,14 +657,20 @@ class HcClient:
             remaining()
             if terminal is None or terminal.get("address") != address:
                 raise ChatError(f"{seat.handle} terminal changed while awaiting reply")
-            status = self._status(terminal)
-            if status == "blocked":
-                return status, ""
-            if status != "working" and (reply := _session_reply(seat, token)) is not None:
+            last_status = self._status(terminal)
+            if last_status == "blocked":
+                if not dialog_noted:
+                    self.transcript.append(
+                        "system",
+                        ("human",),
+                        f"{seat.handle} shows a dialog mid-turn; the room keeps waiting",
+                    )
+                    dialog_noted = True
+            elif last_status != "working" and (reply := _session_reply(seat, token)) is not None:
                 remaining()
                 if self.turn_store is not None:
                     self.turn_store.remove_turn(token)
-                return status, reply
+                return last_status, reply
             self.sleep(min(core.POLL_INTERVAL_S, remaining()))
 
     def _oneshot(
