@@ -368,6 +368,16 @@ Set `HERDR_GROUP_CHAT_SYNTHESIZER` or pass `--synthesizer` to select Pi,
 Claude, Codex, or Grok for phase two. `--agent-timeout NAME=MILLISECONDS`
 overrides the default timeout for one participant and may be repeated.
 
+The relay contains no separate network client and does not broaden agent
+permissions, but the native agents it prompts may use their normal network
+connections and tools. Room transcripts contain message content; the relay
+stores them locally with user-only permissions. Each participant applies its
+own disclosure rules. For an explicitly bounded disclosure, an eligible
+participant verifies its active route and records a non-secret
+`ROUTE_RECEIPT`; addressing `@all` never transfers one agent's eligibility to
+another. Standalone CLI use keeps state in `~/.local/state/herdr-group-chat/`;
+an explicit `--state-dir` always wins.
+
 The relay waits up to ten minutes for an agent turn so an interactive approval
 can be completed in the native agent pane. For Pi and Claude, a complete
 request-token-matched reply in the exact session record can finish collection
