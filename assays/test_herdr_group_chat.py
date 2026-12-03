@@ -9215,7 +9215,10 @@ def test_main_plain_once_message_on_a_fresh_room_reaches_every_participant(
     records = Transcript(tmp_path, "fresh-once-room").read()
     human_sends = [item for item in records if item["sender"] == "human"]
     assert [item["recipients"] for item in human_sends] == [["pi", "claude", "codex", "grok"]]
-    assert records[-1]["sender"] == "grok"
+    # Replies to a message for everyone arrive concurrently and are recorded in
+    # completion order, so only who replied is fixed, not the order.
+    assert records[0]["sender"] == "human"
+    assert sorted(item["sender"] for item in records[1:]) == ["claude", "codex", "grok", "pi"]
 
 
 def test_receipt_dedupe_uses_exact_structured_metadata_not_profile_alone(

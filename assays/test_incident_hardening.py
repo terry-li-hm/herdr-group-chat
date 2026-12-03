@@ -118,7 +118,8 @@ def test_recipient_cap_records_a_visible_journal_event(tmp_path: Path) -> None:
     chat, client, transcript = make_chat(tmp_path, max_turns=2)
     chat.dispatch("@all bounded")
 
-    assert [target for target, _ in client.calls] == ["pi-peer", "claude-peer"]
+    # The two capped recipients are prompted concurrently, so call order is not fixed.
+    assert sorted(target for target, _ in client.calls) == ["claude-peer", "pi-peer"]
     capped = [item for item in transcript.read() if item["kind"] == "turn_capped"]
     assert len(capped) == 1
     assert capped[0]["sender"] == "system"
