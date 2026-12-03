@@ -1,0 +1,828 @@
+#!/usr/bin/env -S uv run --script --python 3.13
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#   "regex>=2024.11.6",
+#   "wcwidth>=0.2.13",
+# ]
+# ///
+"""An experimental roster-driven adapter for local herdr-core terminals."""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from fcntl import LOCK_EX, LOCK_NB, flock
+from functools import partial
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from typing import TextIO
+
+CORE_PATH = Path(__file__).resolve().with_name("herdr-group-chat")
+_loader = SourceFileLoader("hc_group_chat_core", str(CORE_PATH))
+_spec = spec_from_loader(_loader.name, _loader)
+assert _spec is not None
+core = module_from_spec(_spec)
+sys.modules[_spec.name] = core
+_loader.exec_module(core)
+
+ChatError = core.ChatError
+Transcript = core.Transcript
+DEFAULT_STATE_DIR = Path("~/.local/state/hc-group-chat")
+STATE_DIR_ENV = "HC_GROUP_CHAT_STATE_DIR"
+ROOM_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,19}")
+HANDLE_RE = re.compile(r"[a-z][a-z0-9-]{0,15}")
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+FOCUS_ERROR = "open the seat from the Herdr app; the room never moves focus"
+
+
+@dataclass(frozen=True)
+class Seat:
+    handle: str
+    mode: str
+    kind: str
+    argv: list[str]
+    cwd: str
+    env: dict[str, str]
+    preflight: list[list[str]]
+    timeout_ms: int
+    session_file: Path | None = None
+    expect_model: str | None = None
+    preamble: str = ""
+
+
+@dataclass(frozen=True)
+class Roster:
+    room: str
+    synthesizer: str
+    receipt: str
+    seats: tuple[Seat, ...]
+
+
+@contextmanager
+def _owned_text(path: Path, field: str, *, private_roster: bool = False) -> Iterator[TextIO]:
+    fd = os.open(path, FILE_FLAGS)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ChatError(f"{field} must be a regular file owned by the current user")
+        if private_roster and info.st_mode & 0o022:
+            raise ChatError(f"{field} must not be group- or world-writable")
+        with os.fdopen(fd, encoding="utf-8", errors="strict" if private_roster else "replace") as f:
+            fd = -1
+            yield f
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ChatError(f"roster has a duplicate field: {key}")
+        result[key] = value
+    return result
+
+
+def _check_fields(obj: dict[str, Any], allowed: set[str], field: str) -> None:
+    extra = obj.keys() - allowed
+    if extra:
+        raise ChatError(f"{field}.{min(extra)} is not a supported field")
+
+
+def _argv(value: Any, field: str) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(arg, str) and "\0" not in arg for arg in value)
+        or not value[0]
+    ):
+        raise ChatError(f"{field} must be a non-empty argv list of strings")
+    return value
+
+
+def _absolute(value: Any, field: str) -> str:
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
+        raise ChatError(f"{field} must be an absolute path")
+    return value
+
+
+def _seat(obj: Any, index: int) -> Seat:
+    field = f"seats[{index}]"
+    if not isinstance(obj, dict):
+        raise ChatError(f"{field} must be an object")
+    handle = obj.get("handle")
+    if (
+        not isinstance(handle, str)
+        or not HANDLE_RE.fullmatch(handle)
+        or handle in ("all", "system", "human")
+    ):
+        raise ChatError(f"{field}.handle is invalid or reserved")
+    mode = obj.get("mode")
+    kind = obj.get("kind")
+    if mode not in ("persistent", "oneshot"):
+        raise ChatError(f"{field}.mode must be persistent or oneshot")
+    if kind not in (("pi", "claude") if mode == "persistent" else ("command",)):
+        raise ChatError(f"{field}.kind is invalid for {mode}")
+    allowed = {"handle", "mode", "kind", "argv", "cwd", "env", "preflight", "timeout_ms"}
+    allowed.update({"session_file", "expect_model"} if mode == "persistent" else {"preamble"})
+    _check_fields(obj, allowed, field)
+    argv = _argv(obj.get("argv"), f"{field}.argv")
+    cwd = _absolute(obj.get("cwd"), f"{field}.cwd")
+    env = obj.get("env")
+    if not isinstance(env, dict) or not all(
+        key
+        and not key.startswith("-")
+        and "=" not in key
+        and "\0" not in key
+        and isinstance(value, str)
+        and "\0" not in value
+        for key, value in env.items()
+    ):
+        raise ChatError(f"{field}.env must map valid environment names to strings")
+    preflight = obj.get("preflight")
+    if not isinstance(preflight, list):
+        raise ChatError(f"{field}.preflight must be a list of argv lists")
+    checks = [_argv(check, f"{field}.preflight[{i}]") for i, check in enumerate(preflight)]
+    timeout = obj.get("timeout_ms")
+    if type(timeout) is not int or timeout <= 0:
+        raise ChatError(f"{field}.timeout_ms must be a positive integer")
+    if mode == "persistent":
+        session_file = Path(_absolute(obj.get("session_file"), f"{field}.session_file"))
+        model = obj.get("expect_model")
+        if "expect_model" in obj and (not isinstance(model, str) or not model.strip()):
+            raise ChatError(f"{field}.expect_model must be a non-empty string")
+        return Seat(handle, mode, kind, argv, cwd, env, checks, timeout, session_file, model)
+    preamble = obj.get("preamble")
+    if not isinstance(preamble, str):
+        raise ChatError(f"{field}.preamble must be a string")
+    return Seat(handle, mode, kind, argv, cwd, env, checks, timeout, preamble=preamble)
+
+
+def load_roster(path: Path) -> Roster:
+    try:
+        with _owned_text(path, "roster", private_roster=True) as stream:
+            obj = json.load(stream, object_pairs_hook=_json_object)
+    except (OSError, ValueError) as error:
+        raise ChatError(f"invalid roster: {error}") from error
+    if not isinstance(obj, dict):
+        raise ChatError("roster must be a JSON object")
+    _check_fields(obj, {"version", "room", "seats", "synthesizer", "receipt"}, "roster")
+    if type(obj.get("version")) is not int or obj["version"] != 1:
+        raise ChatError("roster.version must be 1")
+    room = obj.get("room")
+    if not isinstance(room, str) or not ROOM_RE.fullmatch(room):
+        raise ChatError("roster.room must match [a-z0-9][a-z0-9-]{0,19}")
+    raw_seats = obj.get("seats")
+    if not isinstance(raw_seats, list) or len(raw_seats) < 2:
+        raise ChatError("roster.seats must be a list of at least two seats")
+    seats = tuple(_seat(seat, index) for index, seat in enumerate(raw_seats))
+    handles = tuple(seat.handle for seat in seats)
+    if len(set(handles)) != len(handles):
+        raise ChatError("roster.seats handles must be unique")
+    synthesizer = obj.get("synthesizer")
+    if synthesizer not in handles:
+        raise ChatError("roster.synthesizer must name a seat")
+    receipt = obj.get("receipt")
+    if (
+        not isinstance(receipt, str)
+        or not receipt.strip()
+        or len(receipt.splitlines()) != 1
+        or ("\n" in receipt or "\r" in receipt or core.credential_kind(receipt) is not None)
+    ):
+        raise ChatError("roster.receipt must be a one-line non-secret summary")
+    return Roster(room, synthesizer, receipt, seats)
+
+
+@dataclass(frozen=True)
+class _SessionSnapshot:
+    """The read-only Path surface the core extractors use, backed by checked bytes.
+
+    Both model attribution and reply parsing must see the same contents, even
+    when the live session is being appended to or its pathname is replaced.
+    """
+
+    text: str
+
+    def is_file(self) -> bool:
+        return True
+
+    def read_text(self, **_kwargs: str) -> str:
+        return self.text
+
+
+def _assistant_entries(snapshot: _SessionSnapshot, kind: str) -> Iterator[tuple[str, dict]]:
+    for line in reversed(snapshot.text.splitlines()):
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or not isinstance(message := record.get("message"), dict):
+            continue
+        if kind == "pi":
+            if record.get("type") == "message" and message.get("role") == "assistant":
+                yield line, message
+        elif record.get("type") == "assistant":
+            yield line, message
+
+
+def _session(seat: Seat) -> _SessionSnapshot | None:
+    assert seat.session_file is not None
+    try:
+        with _owned_text(seat.session_file, f"{seat.handle}.session_file") as stream:
+            return _SessionSnapshot(stream.read())
+    except (OSError, ChatError):
+        return None
+
+
+def _check_model(seat: Seat, message: dict | None) -> None:
+    model = message.get("model") if message is not None else None
+    if seat.expect_model is not None and (
+        not isinstance(model, str) or seat.expect_model not in model
+    ):
+        raise ChatError(
+            f"{seat.handle} answered on {_first_line(model) or 'unknown'}, "
+            f"expected {seat.expect_model}; reply discarded"
+        )
+
+
+def _session_reply(seat: Seat, token: str) -> str | None:
+    snapshot = _session(seat)
+    if snapshot is None:
+        return None
+    extract = (
+        core.extract_pi_session_reply if seat.kind == "pi" else core.extract_claude_session_reply
+    )
+    try:
+        reply = extract(snapshot, token)
+    except ChatError:
+        return None
+    if seat.expect_model is not None:
+        # Pi's extractor has already established that its latest assistant
+        # matched. For Claude, find the latest matching assistant, not merely
+        # the latest one: another entry may have followed the marked answer.
+        for line, message in _assistant_entries(snapshot, seat.kind):
+            try:
+                extract(_SessionSnapshot(line), token)
+            except ChatError:
+                continue
+            _check_model(seat, message)
+            break
+        else:
+            _check_model(seat, None)
+    return reply
+
+
+def _first_line(text: str | bytes | None) -> str:
+    if isinstance(text, bytes):
+        text = text.decode(errors="replace")
+    line = (text or "").strip().splitlines()
+    return _diagnostic(line[0], 200) if line else ""
+
+
+def _diagnostic(text: str, limit: int) -> str:
+    if core.credential_kind(text) is not None:
+        return "[credential-shaped output refused]"
+    return text[:limit]
+
+
+def _ready_line(seat: Seat) -> str:
+    snapshot = _session(seat)
+    if snapshot is not None:
+        for _, message in _assistant_entries(snapshot, seat.kind):
+            content = message.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    block["text"]
+                    for block in content
+                    if isinstance(block, dict) and isinstance(block.get("text"), str)
+                )
+            if isinstance(content, str) and (line := _first_line(content)):
+                _check_model(seat, message)
+                return line
+    raise ChatError(f"{seat.handle} has no readable startup reply in session_file")
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ChatError("review cancelled")
+
+
+class HcClient:
+    """Room targets are roster handles, never inferred from terminal titles."""
+
+    def __init__(
+        self,
+        roster: Roster,
+        transcript: Transcript,
+        *,
+        turn_store: core.TurnStore | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        popen_factory: Callable[..., subprocess.Popen[str]] = subprocess.Popen,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.room = roster.room
+        self.seats = {seat.handle: seat for seat in roster.seats}
+        self.transcript = transcript
+        self.turn_store = turn_store
+        self.hc_bin = os.environ.get("HC_BIN") or "hc"
+        self.runner = runner
+        self.popen_factory = popen_factory
+        self.clock = clock
+        self.sleep = sleep
+        self.unavailable: set[str] = set()
+        self._working: set[str] = set()
+        self._lock = threading.Lock()
+
+    def _name(self, seat: Seat) -> str:
+        return f"{self.room}-{seat.handle}"
+
+    def _hc(self, args: list[str], timeout: float = 30) -> str:
+        try:
+            result = self.runner(
+                [self.hc_bin, *args],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise ChatError(f"hc {args[0]} failed: {type(error).__name__}") from error
+        if result.returncode:
+            detail = _first_line(result.stderr or result.stdout) or "no output"
+            raise ChatError(f"hc {args[0]} exited {result.returncode}: {detail}")
+        return result.stdout
+
+    def _terminals(self, timeout: float = 5) -> list[dict[str, Any]]:
+        try:
+            result = json.loads(self._hc(["ls", "--json"], timeout))
+        except ValueError as error:
+            raise ChatError("hc ls returned invalid JSON") from error
+        terminals = result.get("terminals") if isinstance(result, dict) else None
+        if not isinstance(terminals, list):
+            raise ChatError("hc ls returned an invalid terminals list")
+        return [item for item in terminals if isinstance(item, dict)]
+
+    def _named(self, seat: Seat, terminals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            item
+            for item in terminals
+            if item.get("state") == "live" and item.get("name") == self._name(seat)
+        ]
+
+    def _terminal(self, seat: Seat, terminals: list[dict[str, Any]]) -> dict[str, Any] | None:
+        matches = self._named(seat, terminals)
+        if len(matches) == 1 and matches[0].get("cwd") == seat.cwd:
+            return matches[0]
+        return None
+
+    @staticmethod
+    def _status(terminal: dict[str, Any]) -> str:
+        status = terminal.get("status")
+        return status if status in ("working", "blocked", "done") else "idle"
+
+    def live_targets(self) -> set[str]:
+        return {handle for handle, state in self.states().items() if state != "offline"}
+
+    def states(self) -> dict[str, str]:
+        terminals = (
+            self._terminals()
+            if any(
+                seat.mode == "persistent" and seat.handle not in self.unavailable
+                for seat in self.seats.values()
+            )
+            else []
+        )
+        states = {}
+        for seat in self.seats.values():
+            if seat.mode == "oneshot":
+                with self._lock:
+                    state = "working" if seat.handle in self._working else "idle"
+            elif seat.handle not in self.unavailable and (item := self._terminal(seat, terminals)):
+                state = self._status(item)
+                if state == "done":
+                    state = "idle"
+            else:
+                state = "offline"
+            states[seat.handle] = state
+        return states
+
+    def focus(self, target: str) -> None:
+        raise ChatError(FOCUS_ERROR)
+
+    def focus_workspace(self, workspace_id: str) -> None:
+        raise ChatError(FOCUS_ERROR)
+
+    def agent_tab(self, target: str) -> str:
+        seat = self.seats[target]
+        if seat.mode == "oneshot":
+            return target
+        terminal = None if target in self.unavailable else self._terminal(seat, self._terminals())
+        if (
+            terminal is None
+            or not isinstance(address := terminal.get("address"), str)
+            or not address
+        ):
+            raise ChatError(f"{target} has no live terminal address")
+        return address
+
+    def _preflight(self, seat: Seat, cancel_event: threading.Event | None = None) -> None:
+        for argv in seat.preflight:
+            _check_cancel(cancel_event)
+            try:
+                result = self.runner(
+                    argv,
+                    cwd=seat.cwd,
+                    env=os.environ | seat.env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as error:
+                detail = _first_line(error.stdout or error.stderr) or "timed out after 120 seconds"
+                raise ChatError(f"{seat.handle} route check refused: {detail}") from error
+            except (OSError, ValueError) as error:
+                detail = _first_line(str(error))
+                raise ChatError(f"{seat.handle} route check refused: {detail}") from error
+            if result.returncode:
+                detail = _first_line(result.stdout or result.stderr) or f"exit {result.returncode}"
+                raise ChatError(f"{seat.handle} route check refused: {detail}")
+
+    def launch(self) -> None:
+        """Check, start or reuse, and announce persistent seats in roster order."""
+        for seat in self.seats.values():
+            if seat.mode != "persistent":
+                continue
+            try:
+                self._launch_seat(seat)
+            except ChatError as error:
+                self.unavailable.add(seat.handle)
+                self.transcript.append("system", ("human",), str(error))
+            else:
+                self.unavailable.discard(seat.handle)
+
+    def _launch_seat(self, seat: Seat) -> None:
+        self._preflight(seat)
+        name = self._name(seat)
+        terminals = self._terminals()
+        if self._terminal(seat, terminals) is None:
+            if self._named(seat, terminals):
+                raise ChatError(f"{seat.handle} has a conflicting live terminal name: {name}")
+            env = (
+                ["env", *(f"{key}={value}" for key, value in seat.env.items())] if seat.env else []
+            )
+            self._hc(
+                [
+                    "run",
+                    "--bg",
+                    "--no-notify",
+                    "--name",
+                    name,
+                    "--cwd",
+                    seat.cwd,
+                    "--label",
+                    "vivesca.role=council-seat",
+                    "--label",
+                    f"vivesca.room={self.room}",
+                    *env,
+                    *seat.argv,
+                ]
+            )
+        seconds = math.ceil(seat.timeout_ms / 1000)
+        self._hc(["wait", name, "--timeout", str(seconds)], seconds + 5)
+        self.transcript.append("system", ("human",), f"{seat.handle} ready: {_ready_line(seat)}")
+
+    def turn(
+        self,
+        target: str,
+        prompt: str,
+        timeout_ms: int | None = None,
+        cancel_event: threading.Event | None = None,
+        agent_label: str | None = None,
+    ) -> tuple[str, str]:
+        seat = self.seats[target]
+        _check_cancel(cancel_event)
+        self._preflight(seat, cancel_event)
+        _check_cancel(cancel_event)
+        timeout = seat.timeout_ms if timeout_ms is None else timeout_ms
+        if seat.mode == "oneshot":
+            return self._oneshot(seat, prompt, timeout, cancel_event)
+        return self._persistent(seat, prompt, timeout, cancel_event, agent_label or target)
+
+    def _persistent(
+        self,
+        seat: Seat,
+        prompt: str,
+        timeout: int,
+        cancel_event: threading.Event | None,
+        agent_label: str,
+    ) -> tuple[str, str]:
+        if (marker := core.REPLY_TOKEN_RE.search(prompt)) is None:
+            raise ChatError("relay prompt has no reply token")
+        token = marker.group(1)
+        deadline = self.clock() + timeout / 1000
+
+        def remaining() -> float:
+            _check_cancel(cancel_event)
+            left = deadline - self.clock()
+            if left <= 0:
+                raise ChatError(f"{seat.handle} turn timed out after {timeout} ms")
+            return left
+
+        if seat.handle in self.unavailable:
+            raise ChatError(f"{seat.handle} was not started")
+        terminal = self._terminal(seat, self._terminals(min(5, remaining())))
+        if (
+            terminal is None
+            or not isinstance(address := terminal.get("address"), str)
+            or not address
+        ):
+            raise ChatError(f"{seat.handle} has no live terminal address")
+        if terminal.get("status") == "blocked":
+            return "blocked", ""
+        if self.turn_store is not None:
+            path = self.turn_store.write_turn(token, prompt)
+            prompt = core.HerdrClient._turn_nudge(agent_label, token, path)
+        self._hc(["send", self._name(seat), prompt], min(30, remaining()))
+        while True:
+            terminal = self._terminal(seat, self._terminals(min(5, remaining())))
+            remaining()
+            if terminal is None or terminal.get("address") != address:
+                raise ChatError(f"{seat.handle} terminal changed while awaiting reply")
+            status = self._status(terminal)
+            if status == "blocked":
+                return status, ""
+            if status != "working" and (reply := _session_reply(seat, token)) is not None:
+                remaining()
+                if self.turn_store is not None:
+                    self.turn_store.remove_turn(token)
+                return status, reply
+            self.sleep(min(core.POLL_INTERVAL_S, remaining()))
+
+    def _oneshot(
+        self,
+        seat: Seat,
+        prompt: str,
+        timeout: int,
+        cancel_event: threading.Event | None,
+    ) -> tuple[str, str]:
+        history = self.transcript.state_dir / f"{self.room}.{seat.handle}.history.jsonl"
+        fd = self.transcript._open_regular(history, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+        assert fd is not None
+        with os.fdopen(fd, "a+", encoding="utf-8") as stream:
+            try:
+                flock(stream.fileno(), LOCK_EX | LOCK_NB)
+            except OSError as error:
+                raise ChatError(f"{seat.handle} oneshot history is in use") from error
+            with self._lock:
+                self._working.add(seat.handle)
+            try:
+                full_input = _oneshot_input(stream, seat, prompt)
+                _check_cancel(cancel_event)
+                reply = self._run_oneshot(seat, full_input, timeout, cancel_event)
+                _check_cancel(cancel_event)
+                _refuse_credentials(reply)
+                stream.write(json.dumps({"prompt": prompt, "reply": reply}) + "\n")
+                stream.flush()
+            except (OSError, ValueError) as error:
+                raise ChatError(f"{seat.handle} invalid oneshot history: {error}") from error
+            finally:
+                with self._lock:
+                    self._working.discard(seat.handle)
+        return "done", reply
+
+    def _run_oneshot(
+        self,
+        seat: Seat,
+        full_input: str,
+        timeout: int,
+        cancel_event: threading.Event | None,
+    ) -> str:
+        try:
+            process = self.popen_factory(
+                seat.argv,
+                cwd=seat.cwd,
+                env=os.environ | seat.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
+        except (OSError, ValueError) as error:
+            raise ChatError(
+                f"{seat.handle} oneshot could not start: {_first_line(str(error))}"
+            ) from error
+        deadline = self.clock() + timeout / 1000
+        input_text = full_input
+        stderr = ""
+        try:
+            while True:
+                _check_cancel(cancel_event)
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    detail = _diagnostic(stderr, 300)
+                    _stop_process(process)
+                    raise ChatError(
+                        f"{seat.handle} oneshot timed out (exit {process.returncode}): {detail}"
+                    )
+                try:
+                    stdout, stderr = process.communicate(input_text, timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired as error:
+                    input_text = None
+                    stderr = error.stderr or b""
+                    if isinstance(stderr, bytes):
+                        stderr = stderr.decode(errors="replace")
+        finally:
+            if process.returncode is None:
+                _stop_process(process)
+        if process.returncode or not stdout.strip():
+            detail = _diagnostic(stderr, 300)
+            reason = "empty stdout" if not stdout.strip() and not process.returncode else "failed"
+            raise ChatError(f"{seat.handle} oneshot {reason} (exit {process.returncode}): {detail}")
+        return stdout.strip()
+
+
+def _stop_process(process: subprocess.Popen[str]) -> None:
+    core.HerdrClient._stop_process(process)
+    # Close any pipes still held open by descendants after the bounded reap.
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+
+
+def _refuse_credentials(text: str) -> None:
+    if (kind := core.credential_kind(text)) is not None:
+        raise core.CredentialRefused(
+            f"payload contains a credential-shaped token ({kind}); refused"
+        )
+
+
+def _oneshot_input(stream: TextIO, seat: Seat, prompt: str) -> str:
+    stream.seek(0)
+    parts = [f"PREAMBLE:\n{seat.preamble}"]
+    for index, line in enumerate(stream, 1):
+        record = json.loads(line)
+        if not isinstance(record, dict) or not all(
+            isinstance(record.get(field), str) for field in ("prompt", "reply")
+        ):
+            raise ChatError(f"{seat.handle} invalid oneshot history entry {index}")
+        parts.extend(
+            (
+                f"EARLIER EXCHANGE {index} PROMPT:\n{record['prompt']}",
+                f"EARLIER EXCHANGE {index} REPLY:\n{record['reply']}",
+            )
+        )
+    parts.append(f"CURRENT PROMPT:\n{prompt}")
+    full_input = "\n\n".join(parts) + "\n"
+    _refuse_credentials(full_input)
+    return full_input
+
+
+def _refuse_layout(*_args: object, **_kwargs: object) -> None:
+    raise ChatError(FOCUS_ERROR)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--roster", type=Path, required=True)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--once", metavar="TEXT")
+    parser.add_argument("--show", action="store_true")
+    parser.add_argument("--council-status", action="store_true")
+    parser.add_argument("--council-export", type=Path)
+    parser.add_argument("--agent-timeout", action="append", default=[], metavar="NAME=MS")
+    parser.add_argument("--max-turns", type=int, default=4)
+    parser.add_argument("--inline-prompts", action="store_true")
+    return parser
+
+
+def _once(chat: core.GroupChat, text: str) -> None:
+    before = len(chat.transcript.read())
+    command, _, rest = text.strip().partition(" ")
+    if command in ("/review", "/anneal", "/consensus"):
+        usage = {"/review": "[@agents]", "/anneal": "@author,@critic", "/consensus": "[@agents]"}
+        if not (question := rest.strip()):
+            raise ChatError(f"usage: --once '{command} {usage[command]} QUESTION'")
+        method = {"/review": chat.review, "/anneal": chat.anneal, "/consensus": chat.consensus}
+        method[command](question)
+    elif text.strip() == "/council resume":
+        chat.resume_council(
+            core.ReviewRound(
+                id="",
+                question="",
+                reviewers=(),
+                synthesizer=chat.synthesizer,
+                prompts={},
+                question_seq=None,
+                states={},
+                mode="consensus",
+                recovery_pending=True,
+            )
+        )
+    elif command == "/goal":
+        chat.goal(text)
+    elif command == "/minutes":
+        chat.minutes(rest.strip() or None)
+    else:
+        created = chat.dispatch(text, task=command == "/task")
+        for item in created:
+            core.terminal_print(f"{item['sender']}> {item['body']}")
+        return
+    for item in chat.transcript.read()[before:]:
+        core.terminal_print(f"{item['sender']}> {item['body']}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        roster = load_roster(args.roster)
+        state_dir = args.state_dir or Path(os.environ.get(STATE_DIR_ENV) or DEFAULT_STATE_DIR)
+        with Transcript(state_dir, roster.room) as transcript:
+            if args.council_status:
+                core.terminal_print(core.council_status_message(transcript.read()))
+                return 0
+            if args.council_export is not None:
+                core.terminal_print(
+                    core.export_council_ledger(transcript.read(), args.council_export)
+                )
+                return 0
+            if args.show:
+                for line in core.message_lines(transcript.read(), 100):
+                    core.terminal_print(line)
+                return 0
+            if args.once is None and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+                raise ChatError("interactive mode requires a TTY; use --once or --show")
+            if args.max_turns < 1:
+                raise ChatError("max turns must be positive")
+            timeouts = core.parse_agent_timeouts(
+                args.agent_timeout, tuple(s.handle for s in roster.seats)
+            )
+            transcript.append_if_structured_payload_absent(
+                "system",
+                ("human", "all"),
+                roster.receipt,
+                kind="hc_route_receipt",
+                payload={},
+            )
+            client = HcClient(
+                roster, transcript, turn_store=None if args.inline_prompts else transcript
+            )
+            client.launch()
+            agents = {
+                seat.handle: seat.handle
+                for seat in roster.seats
+                if seat.handle not in client.unavailable
+            }
+            if roster.synthesizer not in agents:
+                raise ChatError(
+                    f"synthesizer @{roster.synthesizer} unavailable; see the room transcript"
+                )
+            chat = core.GroupChat(
+                transcript,
+                agents,
+                client,
+                max_turns=args.max_turns,
+                synthesizer=roster.synthesizer,
+                agent_timeouts=timeouts,
+                host_label="herdr-core",
+            )
+            if args.once is not None:
+                _once(chat, args.once)
+            else:
+                # The isolated core's /layout command is Herdr-plugin specific.
+                # Reuse its command handling but never run its placement subprocess.
+                core.handle_local_command = partial(
+                    core.handle_local_command, layout_runner=_refuse_layout
+                )
+                curses.wrapper(core.run_tui, chat, roster.room)
+        return 0
+    except ChatError as error:
+        core.terminal_print(f"hc-group-chat: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

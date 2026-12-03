@@ -832,6 +832,59 @@ than creating an orchestration Task/Dispatch per conversational turn. It
 introduces no new message bus, MCP dependency, plugin framework, cross-host
 support, or automatic terminal lifecycle ownership.
 
+## herdr-core adapter (experimental)
+
+Run `./hc-group-chat --roster roster.json` inside a herdr-core terminal so
+persistent seats become its children. `--once TEXT` runs a single message or
+room command without the TUI. `--show`, `--council-status`, and
+`--council-export PATH` read existing room state without starting seats.
+`HC_BIN` selects the CLI (default `hc`). The adapter never moves focus;
+open a seat manually from the Herdr app.
+
+The roster specifies executable argv lists, so use only a roster you trust.
+It must be a regular file owned by you and not group- or world-writable
+(`chmod 600 roster.json` is recommended). Example version-1 roster, with
+illustrative local paths and model:
+
+```json
+{
+  "version": 1,
+  "room": "gc-example",
+  "synthesizer": "astra",
+  "receipt": "Local council routes checked",
+  "seats": [
+    {
+      "handle": "astra", "mode": "persistent", "kind": "pi",
+      "argv": ["pi", "--session", "/abs/state/astra.jsonl", "Introduce yourself"],
+      "cwd": "/abs/work", "env": {}, "session_file": "/abs/state/astra.jsonl",
+      "expect_model": "gpt-6.2-astra", "preflight": [], "timeout_ms": 900000
+    },
+    {
+      "handle": "neon", "mode": "oneshot", "kind": "command",
+      "argv": ["/abs/reviewer"], "cwd": "/abs/work", "env": {},
+      "preamble": "Review the proposal.", "preflight": [], "timeout_ms": 2700000
+    }
+  ]
+}
+```
+
+List at least two seats in routing order. Persistent seats support `pi` and
+`claude`; configure each command to write the exact `session_file` you name.
+They reuse a live terminal with the same `<room>-<handle>` and working
+directory. By default the room sends a short file nudge instead of pasting the
+full prompt (`--inline-prompts` opts out). For persistent seats with
+`expect_model` set, a reply from another model is discarded. Each `preflight`
+entry is an argv list and must pass before launch or a turn. An empty list runs
+no checks; the receipt is a non-secret summary, not a substitute for checks.
+If the designated synthesizer cannot start, the room refuses to open.
+
+Oneshot commands receive the preamble, their prior exchanges, and the current
+prompt on stdin. They return the reply on stdout and need no `hc` terminal.
+The transcript and private per-seat history live under
+`~/.local/state/hc-group-chat` (override with `--state-dir DIR` or
+`HC_GROUP_CHAT_STATE_DIR`). Keep this directory private; history contains full
+prompts and replies. `--agent-timeout NAME=MS` overrides a seat's turn timeout.
+
 ## Evaluated pi-tui prototype
 
 A standalone pi-tui frontend for the relay lives in

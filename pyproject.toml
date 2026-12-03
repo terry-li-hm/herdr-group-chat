@@ -37,3 +37,4 @@ select = ["E", "F", "I", "W", "B", "UP", "RUF", "SIM", "S"]
 "release-smoke" = ["S603", "S606"]
 # The adapter executes only argv-based Orca commands and its adjacent checked-in effector.
 "orca-group-chat" = ["S101", "S603", "S606"]
+"hc-group-chat" = ["S101", "S603", "S606"]
