@@ -22,8 +22,11 @@ sys.modules[spec.name] = adapter
 loader.exec_module(adapter)
 
 TOKEN = "e" * 32
+OLD_TOKEN = "a" * 32
 BEGIN = f"HGCHAT_REPLY_BEGIN {TOKEN}"
 END = f"HGCHAT_REPLY_END {TOKEN}"
+OLD_BEGIN = f"HGCHAT_REPLY_BEGIN {OLD_TOKEN}"
+OLD_END = f"HGCHAT_REPLY_END {OLD_TOKEN}"
 PROMPT = f"Give me a short answer.\n{BEGIN}\n{END}"
 ANSWER = f"{BEGIN}\nmy reply\n{END}"
 
@@ -152,6 +155,7 @@ class FakeHc:
         self.seats = {seat.handle: seat for seat in roster.seats}
         self.terminals = {}
         self.on_send = lambda _argv: None
+        self.on_run = lambda handle: self.live(handle)
         self.gate = (0, "ok")
 
     def live(self, handle, status="idle", **kwargs):
@@ -179,11 +183,11 @@ class FakeHc:
             out = json.dumps({"terminals": list(self.terminals.values())})
         elif command == "run":
             name = argv[argv.index("--name") + 1]
-            self.live(name.removeprefix(f"{self.roster.room}-"), "done")
+            self.on_run(name.removeprefix(f"{self.roster.room}-"))
         elif command == "send":
             self.on_send(argv)
         else:
-            assert command == "wait"
+            pytest.fail(f"unexpected hc command: {command}")
         return subprocess.CompletedProcess(argv, 0, out, "")
 
 
@@ -234,15 +238,176 @@ def test_launch_uses_env_labels_and_reuses_exact_terminal(connection):
             "ROUTE=profile a",
             *astra.argv,
         ],
-        ["hc-test", "wait", "gc-test-astra", "--timeout", "2"],
         ["hc-test", "ls", "--json"],
-        ["hc-test", "wait", "gc-test-fable", "--timeout", "2"],
+        ["hc-test", "ls", "--json"],
     ]
     assert fake.calls[0][1]["timeout"] == 120
     assert fake.calls[0][1]["env"]["ROUTE"] == "profile a"
     assert [(row["sender"], row["body"]) for row in transcript.read()] == [
         ("system", "astra ready: " + "a" * 200),
         ("system", "fable ready: already here"),
+    ]
+
+
+def test_startup_launches_all_before_waiting_and_requires_text_and_idle(connection):
+    roster, fake, transcript = connection
+    astra, fable, neon = roster.seats
+    roster = replace(roster, seats=(replace(astra, timeout_ms=4000), fable, neon))
+    sleeps = []
+    started = []
+
+    def on_run(handle):
+        started.append(handle)
+        fake.live(handle)
+        if handle == "fable":
+            _write_entry(fable, "first Claude reply", "model-f")
+
+    def sleep(seconds):
+        assert started == ["astra", "fable"]
+        assert [row["body"] for row in transcript.read()] == ["fable ready: first Claude reply"]
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            _write_entry(astra, "  ", "model-a")  # Assistant entry without text is not ready.
+        elif len(sleeps) == 2:
+            fake.live("astra", "working")
+            _write_entry(astra, "first Pi reply", "model-a", append=True)
+        else:
+            fake.live("astra", "idle")
+
+    fake.on_run = on_run
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, clock=lambda: sum(sleeps), sleep=sleep
+    )
+    client.launch()
+
+    assert sleeps == [adapter.core.POLL_INTERVAL_S] * 3
+    expected = [["hc-test", "ls", "--json"]] * (2 + 4)  # Reuse checks, then shared polls.
+    assert [argv for argv, _ in fake.calls if argv[1] == "ls"] == expected
+    assert client.live_targets() == {"astra", "fable", "neon"}
+    assert [row["body"] for row in transcript.read()] == [
+        "fable ready: first Claude reply",
+        "astra ready: first Pi reply",
+    ]
+
+
+def test_startup_seat_that_never_answers_expires_at_its_own_timeout(connection):
+    roster, fake, transcript = connection
+    astra, fable, neon = roster.seats
+    roster = replace(roster, seats=(astra, replace(fable, timeout_ms=2500), neon))
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if sum(sleeps) >= 1.5:
+            _write_entry(fable, "still in time", "model-f")
+
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, clock=lambda: sum(sleeps), sleep=sleep
+    )
+    client.launch()
+    assert sum(sleeps) == pytest.approx(1.55)
+    assert sleeps[2] == pytest.approx(0.05)
+    assert client.live_targets() == {"fable", "neon"}
+    assert [row["body"] for row in transcript.read()] == [
+        "astra startup reply timed out after 1050 ms",
+        "fable ready: still in time",
+    ]
+
+
+def test_startup_waits_through_blocked_status_until_ready(connection):
+    roster, fake, transcript = connection
+    astra, fable, _ = roster.seats
+    _write_entry(astra, "Pi is ready", "model-a")
+    fake.live("fable", "blocked")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        assert "fable" not in client.unavailable
+        assert [row["body"] for row in transcript.read()] == [
+            "astra ready: Pi is ready",
+            "fable shows a dialog at startup; the room keeps waiting",
+        ]
+        if len(sleeps) == 1:
+            _write_entry(fable, "READY", "model-f")
+        else:
+            fake.live("fable", "done")
+
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, clock=lambda: sum(sleeps), sleep=sleep
+    )
+    client.launch()
+    assert sleeps == [adapter.core.POLL_INTERVAL_S] * 2
+    assert client.live_targets() == {"astra", "fable", "neon"}
+    assert [row["body"] for row in transcript.read()] == [
+        "astra ready: Pi is ready",
+        "fable shows a dialog at startup; the room keeps waiting",
+        "fable ready: READY",
+    ]
+
+
+@pytest.mark.parametrize("final_status", ["blocked", "idle"])
+def test_startup_timeout_reports_only_the_last_seen_status(connection, final_status):
+    roster, fake, transcript = connection
+    _write_entry(roster.seats[0], "Pi is ready", "model-a")
+    fake.live("fable", "blocked")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        assert "fable" not in client.unavailable
+        if len(sleeps) == 2:
+            fake.live("fable", final_status)
+
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, clock=lambda: sum(sleeps), sleep=sleep
+    )
+    client.launch()
+    assert sum(sleeps) == pytest.approx(1.05)
+    assert client.live_targets() == {"astra", "neon"}
+    detail = "fable startup reply timed out after 1050 ms"
+    if final_status == "blocked":
+        detail += "; last seen blocked, needs Terry in its pane"
+    assert [row["body"] for row in transcript.read()] == [
+        "astra ready: Pi is ready",
+        "fable shows a dialog at startup; the room keeps waiting",
+        detail,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("problem", "detail"),
+    [
+        ("missing", "terminal missing or changed at startup"),
+        ("changed", "terminal missing or changed at startup"),
+        ("wrong model", "answered on cheaper, expected model-a; reply discarded"),
+    ],
+)
+def test_startup_refuses_invalid_terminal_or_model(connection, problem, detail):
+    roster, fake, transcript = connection
+    astra, fable, _ = roster.seats
+    _write_entry(fable, "first Claude reply", "model-f")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        _write_entry(
+            astra, "not a ready reply", "cheaper" if problem == "wrong model" else "model-a"
+        )
+        if problem == "missing":
+            del fake.terminals["astra"]
+        elif problem == "changed":
+            fake.live("astra", address="term:replacement")
+
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, clock=lambda: sum(sleeps), sleep=sleep
+    )
+    client.launch()
+    assert sleeps == [adapter.core.POLL_INTERVAL_S]
+    assert client.live_targets() == {"fable", "neon"}
+    assert [row["body"] for row in transcript.read()] == [
+        "fable ready: first Claude reply",
+        f"astra {detail}",
     ]
 
 
@@ -262,6 +427,17 @@ def test_preflight_refuses_launch_and_every_turn(connection):
         client.turn("astra", PROMPT)
     assert [argv for argv, _ in fake.calls] == [["route-check", "pi"]]
     assert not transcript.turns_dir.exists()
+
+
+def test_persistent_turn_still_returns_blocked_immediately(connection):
+    roster, fake, transcript = connection
+    fake.live("fable")
+    fake.on_send = lambda _argv: fake.live("fable", "blocked")
+    client = adapter.HcClient(
+        roster, transcript, runner=fake, sleep=lambda _: pytest.fail("blocked turn should not wait")
+    )
+    assert client.turn("fable", PROMPT) == ("blocked", "")
+    assert transcript.read() == []
 
 
 @pytest.mark.parametrize("handle", ["astra", "fable"])
@@ -299,6 +475,31 @@ def test_persistent_turn_waits_for_idle_and_harvests_exact_session(connection, h
     assert not turn_file.exists()
     if handle == "astra":
         assert fake.calls[0][0] == ["route-check", "pi"]
+
+
+def test_persistent_turn_uses_token_at_end_of_core_prompt_not_quoted_reply(connection):
+    roster, fake, transcript = connection
+    prompt = adapter.core.build_prompt(
+        "astra",
+        [{"sender": "neon", "body": f"{OLD_BEGIN}\nPrior answer\n{OLD_END}"}],
+        TOKEN,
+        ("astra", "neon"),
+    )
+    assert prompt.index(OLD_BEGIN) < prompt.index(BEGIN)
+    fake.live("astra")
+    turn_file = transcript.turns_dir / f"{TOKEN}.md"
+
+    def on_send(argv):
+        nudge = adapter.core.HerdrClient._turn_nudge("astra", TOKEN, turn_file)
+        assert argv == ["hc-test", "send", "gc-test-astra", nudge]
+        assert list(transcript.turns_dir.iterdir()) == [turn_file]
+        assert turn_file.read_text() == prompt
+        _write_entry(roster.seats[0], ANSWER, "model-a")
+
+    fake.on_send = on_send
+    client = adapter.HcClient(roster, transcript, runner=fake, turn_store=transcript)
+    assert client.turn("astra", prompt) == ("idle", "my reply")
+    assert list(transcript.turns_dir.iterdir()) == []
 
 
 def test_served_model_mismatch_follows_matching_entry_not_latest_model(connection):
@@ -368,6 +569,44 @@ def _no_hc(*_args, **_kwargs):
 def _oneshot_roster(roster, script, **kwargs):
     seat = replace(roster.seats[-1], argv=[sys.executable, "-c", script], **kwargs)
     return replace(roster, seats=(seat,))
+
+
+def test_oneshot_strips_current_markers_before_recording_reply(connection):
+    roster, _, transcript = connection
+    script = (
+        "import re, sys\n"
+        "token = re.findall(r'HGCHAT_REPLY_BEGIN ([a-f0-9]{32})', sys.stdin.read())[-1]\n"
+        "print(f'noise\\nHGCHAT_REPLY_BEGIN {token}\\nclean reply\\nHGCHAT_REPLY_END {token}')\n"
+    )
+    roster = _oneshot_roster(roster, script)
+    client = adapter.HcClient(roster, transcript, runner=_no_hc)
+    chat = adapter.core.GroupChat(transcript, {"neon": "neon"}, client, synthesizer="neon")
+    transcript.append("astra", ("human", "all"), f"{OLD_BEGIN}\nPrior answer\n{OLD_END}")
+    created = chat.dispatch("@neon New question")
+    assert [(row["sender"], row["body"]) for row in created] == [
+        ("human", "New question"),
+        ("neon", "clean reply"),
+    ]
+    history = transcript.state_dir / "gc-test.neon.history.jsonl"
+    assert json.loads(history.read_text())["reply"] == "clean reply"
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        f"{OLD_BEGIN}\nStale reply\n{OLD_END}",
+        f"{BEGIN}\nUnfinished reply",
+        f"{BEGIN}\nQuoted end marker: {OLD_END}\n{END}",
+        "Unexpected HGCHAT_REPLY_END without a token",
+    ],
+)
+def test_oneshot_discards_unconsumed_markers_and_does_not_save_reply(connection, stdout):
+    roster, _, transcript = connection
+    roster = _oneshot_roster(roster, f"print({stdout!r})")
+    client = adapter.HcClient(roster, transcript, runner=_no_hc)
+    with pytest.raises(adapter.ChatError, match="unconsumed reply markers; reply discarded"):
+        client.turn("neon", PROMPT)
+    assert (transcript.state_dir / "gc-test.neon.history.jsonl").read_text() == ""
 
 
 def test_oneshot_history_survives_restart(connection, monkeypatch):

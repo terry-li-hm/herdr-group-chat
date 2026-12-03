@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import curses
 import json
-import math
 import os
 import re
 import stat
@@ -21,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from functools import partial
@@ -303,7 +302,7 @@ def _diagnostic(text: str, limit: int) -> str:
     return text[:limit]
 
 
-def _ready_line(seat: Seat) -> str:
+def _ready_line(seat: Seat) -> str | None:
     snapshot = _session(seat)
     if snapshot is not None:
         for _, message in _assistant_entries(snapshot, seat.kind):
@@ -317,7 +316,23 @@ def _ready_line(seat: Seat) -> str:
             if isinstance(content, str) and (line := _first_line(content)):
                 _check_model(seat, message)
                 return line
-    raise ChatError(f"{seat.handle} has no readable startup reply in session_file")
+    return None
+
+
+def _prompt_reply_token(prompt: str) -> str | None:
+    # Core prompt builders append this turn's marker pair after all quoted material.
+    tokens = core.REPLY_TOKEN_RE.findall(prompt)
+    return tokens[-1] if tokens else None
+
+
+def _oneshot_reply(stdout: str, token: str | None) -> str:
+    reply = stdout.strip()
+    if token is not None:
+        with suppress(ChatError):
+            reply = core.extract_reply(stdout, token)
+    if "HGCHAT_REPLY_BEGIN" in reply or "HGCHAT_REPLY_END" in reply:
+        raise ChatError("oneshot reply contains unconsumed reply markers; reply discarded")
+    return reply
 
 
 def _check_cancel(cancel_event: threading.Event | None) -> None:
@@ -470,48 +485,116 @@ class HcClient:
                 raise ChatError(f"{seat.handle} route check refused: {detail}")
 
     def launch(self) -> None:
-        """Check, start or reuse, and announce persistent seats in roster order."""
+        """Start persistent seats in roster order before waiting for any reply."""
+        pending: dict[str, str | None] = {}
         for seat in self.seats.values():
             if seat.mode != "persistent":
                 continue
             try:
-                self._launch_seat(seat)
+                pending[seat.handle] = self._launch_seat(seat)
             except ChatError as error:
-                self.unavailable.add(seat.handle)
-                self.transcript.append("system", ("human",), str(error))
-            else:
-                self.unavailable.discard(seat.handle)
+                self._startup_failed(seat.handle, str(error))
+        self._await_startup(pending)
 
-    def _launch_seat(self, seat: Seat) -> None:
+    def _launch_seat(self, seat: Seat) -> str | None:
         self._preflight(seat)
         name = self._name(seat)
         terminals = self._terminals()
-        if self._terminal(seat, terminals) is None:
-            if self._named(seat, terminals):
-                raise ChatError(f"{seat.handle} has a conflicting live terminal name: {name}")
-            env = (
-                ["env", *(f"{key}={value}" for key, value in seat.env.items())] if seat.env else []
-            )
-            self._hc(
-                [
-                    "run",
-                    "--bg",
-                    "--no-notify",
-                    "--name",
-                    name,
-                    "--cwd",
-                    seat.cwd,
-                    "--label",
-                    "vivesca.role=council-seat",
-                    "--label",
-                    f"vivesca.room={self.room}",
-                    *env,
-                    *seat.argv,
-                ]
-            )
-        seconds = math.ceil(seat.timeout_ms / 1000)
-        self._hc(["wait", name, "--timeout", str(seconds)], seconds + 5)
-        self.transcript.append("system", ("human",), f"{seat.handle} ready: {_ready_line(seat)}")
+        if terminal := self._terminal(seat, terminals):
+            address = terminal.get("address")
+            if not isinstance(address, str) or not address:
+                raise ChatError(f"{seat.handle} has no live terminal address at startup")
+            return address
+        if self._named(seat, terminals):
+            raise ChatError(f"{seat.handle} has a conflicting live terminal name: {name}")
+        env = ["env", *(f"{key}={value}" for key, value in seat.env.items())] if seat.env else []
+        self._hc(
+            [
+                "run",
+                "--bg",
+                "--no-notify",
+                "--name",
+                name,
+                "--cwd",
+                seat.cwd,
+                "--label",
+                "vivesca.role=council-seat",
+                "--label",
+                f"vivesca.room={self.room}",
+                *env,
+                *seat.argv,
+            ]
+        )
+        return None  # Bind a new terminal at its first observation in hc ls.
+
+    def _startup_failed(self, handle: str, detail: str) -> None:
+        self.unavailable.add(handle)
+        self.transcript.append("system", ("human",), detail)
+
+    def _await_startup(self, pending: dict[str, str | None]) -> None:
+        started = self.clock()
+        deadlines = {handle: started + self.seats[handle].timeout_ms / 1000 for handle in pending}
+        last_status: dict[str, str] = {}
+        dialog_notices: set[str] = set()
+
+        def expire(now: float) -> None:
+            for handle in tuple(pending):
+                if now >= deadlines[handle]:
+                    del pending[handle]
+                    timeout = self.seats[handle].timeout_ms
+                    detail = f"{handle} startup reply timed out after {timeout} ms"
+                    if last_status.get(handle) == "blocked":
+                        detail += "; last seen blocked, needs Terry in its pane"
+                    self._startup_failed(handle, detail)
+
+        while pending:
+            now = self.clock()
+            expire(now)
+            if not pending:
+                break
+            try:
+                terminals = self._terminals(min(5, max(deadlines[h] for h in pending) - now))
+            except ChatError as error:
+                expire(self.clock())
+                for handle in pending:
+                    self._startup_failed(handle, f"{handle} startup failed: {error}")
+                break
+            expire(self.clock())
+            for handle, bound_address in tuple(pending.items()):
+                seat = self.seats[handle]
+                try:
+                    terminal = self._terminal(seat, terminals)
+                    address = terminal.get("address") if terminal else None
+                    if (
+                        not isinstance(address, str)
+                        or not address
+                        or (bound_address is not None and bound_address != address)
+                    ):
+                        raise ChatError(f"{handle} terminal missing or changed at startup")
+                    pending[handle] = address
+                    status = self._status(terminal)
+                    last_status[handle] = status
+                    if status == "blocked":
+                        if handle not in dialog_notices:
+                            self.transcript.append(
+                                "system",
+                                ("human",),
+                                f"{handle} shows a dialog at startup; the room keeps waiting",
+                            )
+                            dialog_notices.add(handle)
+                        continue
+                    if status == "working" or (line := _ready_line(seat)) is None:
+                        continue
+                except ChatError as error:
+                    self._startup_failed(handle, str(error))
+                else:
+                    self.unavailable.discard(handle)
+                    self.transcript.append("system", ("human",), f"{handle} ready: {line}")
+                del pending[handle]
+            if pending:
+                remaining = min(deadlines[h] for h in pending) - self.clock()
+                if remaining > 0:
+                    self.sleep(min(core.POLL_INTERVAL_S, remaining))
 
     def turn(
         self,
@@ -538,9 +621,8 @@ class HcClient:
         cancel_event: threading.Event | None,
         agent_label: str,
     ) -> tuple[str, str]:
-        if (marker := core.REPLY_TOKEN_RE.search(prompt)) is None:
+        if (token := _prompt_reply_token(prompt)) is None:
             raise ChatError("relay prompt has no reply token")
-        token = marker.group(1)
         deadline = self.clock() + timeout / 1000
 
         def remaining() -> float:
@@ -600,8 +682,9 @@ class HcClient:
             try:
                 full_input = _oneshot_input(stream, seat, prompt)
                 _check_cancel(cancel_event)
-                reply = self._run_oneshot(seat, full_input, timeout, cancel_event)
+                stdout = self._run_oneshot(seat, full_input, timeout, cancel_event)
                 _check_cancel(cancel_event)
+                reply = _oneshot_reply(stdout, _prompt_reply_token(prompt))
                 _refuse_credentials(reply)
                 stream.write(json.dumps({"prompt": prompt, "reply": reply}) + "\n")
                 stream.flush()
@@ -662,7 +745,7 @@ class HcClient:
             detail = _diagnostic(stderr, 300)
             reason = "empty stdout" if not stdout.strip() and not process.returncode else "failed"
             raise ChatError(f"{seat.handle} oneshot {reason} (exit {process.returncode}): {detail}")
-        return stdout.strip()
+        return stdout
 
 
 def _stop_process(process: subprocess.Popen[str]) -> None:
