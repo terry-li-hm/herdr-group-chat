@@ -192,8 +192,8 @@ further prompts. Mentions select the participants; without any, every
 participant takes part. `--rounds` defaults to 4 (maximum 10) and `--budget` to
 30 minutes (maximum 180); a missing objective returns
 `Usage: /goal [@agents] OBJECTIVE [--rounds N] [--budget MINUTES]`. `/goal` is
-refused while a council round or an ordinary delivery is active, and while a
-goal runs, ordinary sends wait.
+refused while a council round or an ordinary delivery is active.
+Plain text typed during a goal is logged immediately and sent verbatim to every seat in the next round; the goal result counts any notes logged but not delivered.
 
 Round 1 is a blind parallel pass, exactly as `/review`'s blind pool: each seat
 works independently and sees no other reply. Every later-round prompt carries
@@ -216,9 +216,9 @@ refuse-to-overwrite, exclusive-create, mode 0600, remove-partial-leaf
 semantics. The room then appends one human-only `goal_result` system item with
 the rounds run, the stop reason, and the minutes path; that item is hidden
 from every seat. All goal items carry
-`meta={"goal_id", "goal_round", "goal_participants"}` and stay visible in later
-prompts only to the goal's participants, exactly like council scope, so a
-non-participant seat never receives them.
+`meta={"goal_id", "goal_round", "goal_participants"}`. Goal items that appear
+in later prompts are scoped to the goal's participants, exactly like council
+scope, so a non-participant seat never receives them.
 
 Nothing in goal mode sends, publishes, pushes, or deletes. Each seat is told
 the human is away, works toward the objective with its ordinary tools, may

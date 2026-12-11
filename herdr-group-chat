@@ -269,6 +269,7 @@ class GoalRound(ReviewRound):
     current_round: int = 0
     rounds_run: int = 0
     replies: dict[int, dict[str, str]] = field(default_factory=dict)
+    queued_notes: list[str] = field(default_factory=list)
     failure_streaks: dict[str, int] = field(default_factory=dict)
     stop_reason: str | None = None
     stop_detail: str | None = None
@@ -1051,7 +1052,8 @@ class Transcript:
             "at": utc_now(),
             "sender": sender,
             "recipients": list(recipients),
-            "body": body.strip(),
+            # Goal notes are replayed verbatim; their caller removes the submit newline.
+            "body": body if kind == "goal_note" else body.strip(),
             "kind": kind,
         }
         if round_id is not None:
@@ -2047,13 +2049,10 @@ SIGNAL_KIND_NAMES: Mapping[str, str] = {
     "credential_refused": "refused",
 }
 
-# Kinds an agent must never see in a prompt. Signal lines, human-only
-# hints, minutes notes, and the goal result stay journal events for the human;
-# the command hint is human-facing only, minutes notes and the goal result are
-# addressed to the human, and signal kinds keep their own counts in
-# room_signal_counts.
+# Kinds excluded from ordinary prompts. Goal notes are delivered only through
+# the next goal round's queue; the other kinds are journal events for the human.
 AGENT_HIDDEN_KINDS: frozenset[str] = frozenset(
-    {*SIGNAL_KIND_NAMES, "hint", "intent", "minutes", "goal_result"}
+    {*SIGNAL_KIND_NAMES, "hint", "intent", "minutes", "goal_result", "goal_note"}
 )
 
 
@@ -2179,6 +2178,8 @@ def build_goal_prompt(
     token: str,
     participants: Sequence[str],
     host: str = "Herdr",
+    *,
+    human_notes: Sequence[str] = (),
 ) -> str:
     """Prompt one seat for one unattended goal round toward the objective.
 
@@ -2213,6 +2214,10 @@ def build_goal_prompt(
             "the current best proposal and have nothing to add, reply with "
             "exactly AGREED on the first line followed by at most one sentence."
         )
+    if human_notes:
+        notes = "\n\n".join(f"[human] {note}" for note in human_notes)
+        heading = "Messages the human sent during this goal, verbatim, oldest first:"
+        header += f"\n\n{heading}\n\n{notes}"
     return (
         f"{header}\n\n"
         f"Objective:\n\n{objective}\n\n"
@@ -2301,12 +2306,13 @@ def minutes_items(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Project transcript items for minutes: no receipts, no signal lines.
 
     A reply that opens with a ROUTE_RECEIPT keeps only its remaining text, so
-    a receipt-only reply drops out entirely; room-signal system lines never
-    reach the synthesizer. Everything else is passed through unchanged.
+    a receipt-only reply drops out entirely. Room signals and queued goal notes
+    never reach the synthesizer: notes go only to the next goal round, if any.
     """
     projected: list[dict[str, Any]] = []
     for item in items:
-        if item.get("kind") in SIGNAL_KIND_NAMES:
+        kind = item.get("kind")
+        if kind in SIGNAL_KIND_NAMES or kind == "goal_note":
             continue
         body = _message_body(item)
         receipt = route_receipt_first_line(body)
@@ -3887,14 +3893,18 @@ class GroupChat:
         reason = "rounds"
         detail: str | None = None
         for index in range(1, goal.rounds_cap + 1):
-            if goal.cancel_event.is_set():
-                reason = "cancelled"
-                break
-            if time.monotonic() >= goal.deadline:
-                reason = "budget"
-                break
-            goal.current_round = index
             with goal.lock:
+                if goal.cancel_event.is_set():
+                    reason = "cancelled"
+                    break
+                if time.monotonic() >= goal.deadline:
+                    reason = "budget"
+                    break
+                # Advance and drain together so a submitted note targets the round
+                # that actually uses it, even at the boundary between rounds.
+                goal.current_round = index
+                human_notes = tuple(goal.queued_notes)
+                goal.queued_notes.clear()
                 previous = goal.replies.get(index - 1, {})
                 prior = {name: previous[name] for name in goal.reviewers if name in previous}
             prompts = {
@@ -3907,6 +3917,7 @@ class GroupChat:
                     uuid.uuid4().hex,
                     tuple(self.agents),
                     self.host_label,
+                    human_notes=human_notes,
                 )
                 for agent in goal.reviewers
             }
@@ -3951,34 +3962,40 @@ class GroupChat:
             goal.stop_detail = detail
             goal.minutes_path = minutes_path
             rounds_run = goal.rounds_run
-            cancelled = goal.cancel_event.is_set()
-        head = f"Goal stopped after {rounds_run} round(s): {reason}"
-        if detail:
-            head += f" ({detail})"
-        if minutes_path is not None:
-            body = f"{head}. Minutes: {minutes_path}."
-        elif cancelled:
-            body = f"{head}. Participants may continue working; minutes were not written."
-        else:
-            body = f"{head}. Minutes were not written."
-        self.transcript.append(
-            "system",
-            ("human",),
-            body,
-            kind="goal_result",
-            round_id=goal.id,
-            meta=goal_item_meta(
-                goal,
-                rounds_run,
-                {
-                    "rounds_run": rounds_run,
-                    "stop_reason": reason,
-                    "stop_detail": detail,
-                    "minutes_path": minutes_path,
-                },
-            ),
-        )
-        with goal.lock:
+            head = f"Goal stopped after {rounds_run} round(s): {reason}"
+            if detail:
+                head += f" ({detail})"
+            if minutes_path is not None:
+                body = f"{head}. Minutes: {minutes_path}."
+            elif goal.cancel_event.is_set():
+                body = f"{head}. Participants may continue working; minutes were not written."
+            else:
+                body = f"{head}. Minutes were not written."
+            # Close the queue and commit its final count atomically with note appends.
+            undelivered_notes = len(goal.queued_notes)
+            if undelivered_notes:
+                body += (
+                    f" {undelivered_notes} queued human message(s) were logged but not delivered."
+                )
+            self.transcript.append(
+                "system",
+                ("human",),
+                body,
+                kind="goal_result",
+                round_id=goal.id,
+                meta=goal_item_meta(
+                    goal,
+                    rounds_run,
+                    {
+                        "rounds_run": rounds_run,
+                        "stop_reason": reason,
+                        "stop_detail": detail,
+                        "minutes_path": minutes_path,
+                        "undelivered_notes": undelivered_notes,
+                    },
+                ),
+            )
+            goal.queued_notes.clear()
             goal.result_line = body
         return goal
 
@@ -6520,6 +6537,41 @@ class ReviewController:
             prefix = review.mode.title()
         return f"{prefix}: " + " · ".join(labels)
 
+    def is_goal_active(self) -> bool:
+        with self._lock:
+            return isinstance(self._active, GoalRound)
+
+    def queue_goal_message(self, text: str) -> str:
+        """Log a human note now and reserve it for the next goal round."""
+        with self._lock:
+            goal = self._active
+            if not isinstance(goal, GoalRound):
+                return "No goal is running."
+            with goal.lock:
+                # Only a started goal can account for notes in its result.
+                if goal.question_seq is None:
+                    return self.refusal_line()
+                if goal.result_line is not None:
+                    return "No goal is running."
+                current_round = goal.current_round
+                next_round = current_round + 1
+                body = text.removesuffix("\n")
+                try:
+                    self.chat.transcript.append(
+                        "human",
+                        goal.reviewers,
+                        body,
+                        kind="goal_note",
+                        round_id=goal.id,
+                        meta=goal_item_meta(goal, current_round, {"queued_for_round": next_round}),
+                    )
+                except CredentialRefused as error:
+                    return str(error)
+                goal.queued_notes.append(body)
+        if current_round < goal.rounds_cap:
+            return f"Logged to the room; queued for goal round {next_round}."
+        return "Logged to the room; this is the goal's last round, so the seats will not see it."
+
     def refusal_line(self) -> str:
         """Name what blocks an ordinary send while a controller round runs."""
         with self._lock:
@@ -7237,7 +7289,11 @@ def _run_tui_loop(
         if key in ("\n", "\r") or (key == "\x1b" and pending_intent is not None):
             if not buffer.strip():
                 continue
-            if key == "\x1b":
+            goal_note = not buffer.startswith("/") and reviews.is_goal_active()
+            if goal_note:
+                # Treat plain text as a note even if it could resolve to a command.
+                pending_intent = None
+            elif key == "\x1b":
                 # Esc sends the buffer exactly as written through the plain path.
                 pending_intent = None
                 status_override = None
@@ -7270,7 +7326,7 @@ def _run_tui_loop(
             deliveries.clear_notice()
             reviews.clear_notice()
             status_override = None
-            view_result = handle_view_command(buffer)
+            view_result = None if goal_note else handle_view_command(buffer)
             if view_result is not None:
                 view, status = view_result
                 status_override = (
@@ -7299,7 +7355,7 @@ def _run_tui_loop(
                 buffer = ""
                 continue
             try:
-                command_status = handle_local_command(buffer, chat, reviews)
+                command_status = None if goal_note else handle_local_command(buffer, chat, reviews)
             except ChatError as error:
                 command_status = str(error)
                 status_override = "independent"
@@ -7308,8 +7364,8 @@ def _run_tui_loop(
                 status_override = "independent" if not reviews.is_active() else None
                 buffer = ""
                 continue
-            if reviews.is_active():
-                status = reviews.refusal_line()
+            if goal_note or reviews.is_active():
+                status = reviews.queue_goal_message(buffer) if goal_note else reviews.refusal_line()
                 status_override = "independent"
                 buffer = ""
                 continue

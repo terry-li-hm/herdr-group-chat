@@ -11717,6 +11717,156 @@ def test_goal_status_row_and_completion_notice_through_the_controller(
     assert "Minutes:" in reviews.status()
 
 
+def run_tui_submission_during_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    *,
+    rounds: int,
+    expected_status: str,
+) -> tuple[list[dict], Transcript, list[tuple[str, str]]]:
+    chat, client, transcript = make_blocking_ordinary_chat(tmp_path)
+    reviews: list[ReviewController] = []
+    before_release: list[dict] = []
+
+    class TrackingReviewController(ReviewController):
+        def __init__(self, tracked_chat: object) -> None:
+            super().__init__(tracked_chat)
+            reviews.append(self)
+
+    def track_draw(
+        _screen, _transcript, _room, _buffer, status, _participants, _scroll=0, **_kwargs
+    ) -> int:
+        if status == expected_status and not client.release.is_set():
+            before_release[:] = transcript.read()
+        return 0
+
+    screen = ScriptedTuiScreen(
+        [
+            *list(f"/goal keep improving the notes --rounds {rounds}\n"),
+            "WAIT_FOR_REVIEW",
+            *list(text + "\n"),
+            "RELEASE_WORKER",
+            "\x11",
+        ],
+        client,
+        review_wait=lambda: _wait_until(lambda: len(client.calls) == 2, HARNESS_WAIT_S),
+        release_wait=lambda: reviews[0].wait(HARNESS_WAIT_S),
+    )
+    monkeypatch.setattr(module.curses, "curs_set", lambda _visibility: None)
+    monkeypatch.setattr(module, "draw_tui", track_draw)
+    monkeypatch.setattr(module, "ReviewController", TrackingReviewController)
+
+    run_tui(screen, chat, "goal-note-room")
+
+    # An empty snapshot means the exact status never appeared during the blocked round.
+    assert before_release, f"did not show status before releasing the goal seats: {expected_status}"
+    return before_release, transcript, client.calls
+
+
+def test_tui_logs_plain_goal_note_immediately_and_delivers_it_only_in_round_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Intent-like text must queue as-is, including leading and trailing spaces.
+    text = "  ask @pi to update the note  "
+    before_release, transcript, calls = run_tui_submission_during_goal(
+        tmp_path,
+        monkeypatch,
+        text,
+        rounds=3,
+        expected_status="Logged to the room; queued for goal round 2.",
+    )
+
+    objective, note = before_release
+    assert objective["kind"] == "goal"
+    assert note["kind"] == "goal_note"
+    assert note["sender"] == "human"
+    assert note["recipients"] == ["pi", "claude"]
+    assert note["body"] == text
+    assert note["round_id"] == objective["round_id"]
+    assert note["meta"] == {
+        "goal_id": objective["round_id"],
+        "goal_round": 1,
+        "goal_participants": ["pi", "claude"],
+        "queued_for_round": 2,
+    }
+    assert message_lines([note], 80)[0].startswith("human> ")
+    assert [item for item in transcript.read() if item["kind"] == "goal_note"] == [note]
+    assert goal_result(transcript)["meta"]["undelivered_notes"] == 0
+
+    second_round_marker = "unattended round 2 of 3"
+    assert sum("unattended round" in prompt for _, prompt in calls) == 6
+    round_two = [(target, prompt) for target, prompt in calls if second_round_marker in prompt]
+    assert sorted(target for target, _ in round_two) == ["claude-peer", "pi-peer"]
+    for _, prompt in round_two:
+        section = "Messages the human sent during this goal, verbatim, oldest first:"
+        assert prompt.index("Previous round (1)") < prompt.index(section)
+        assert f"{section}\n\n[human] {text}\n\nObjective:" in prompt
+        assert prompt.count(text) == 1
+    assert all(text not in prompt for _, prompt in calls if second_round_marker not in prompt)
+
+
+def test_tui_logs_last_round_goal_note_without_delivering_it_to_any_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "Also check the reply-by date."
+    before_release, transcript, calls = run_tui_submission_during_goal(
+        tmp_path,
+        monkeypatch,
+        text,
+        rounds=1,
+        expected_status=(
+            "Logged to the room; this is the goal's last round, so the seats will not see it."
+        ),
+    )
+
+    assert [item["kind"] for item in before_release] == ["goal", "goal_note"]
+    assert before_release[-1]["body"] == text
+    assert all(text not in prompt for _, prompt in calls)
+    result = goal_result(transcript)
+    assert result["meta"]["undelivered_notes"] == 1
+    assert result["body"].endswith(" 1 queued human message(s) were logged but not delivered.")
+
+
+def test_tui_still_refuses_task_commands_during_a_goal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "/task @pi check the appendix"
+    before_release, transcript, calls = run_tui_submission_during_goal(
+        tmp_path,
+        monkeypatch,
+        text,
+        rounds=2,
+        expected_status="A goal is running; use /cancel or wait before sending.",
+    )
+
+    assert [item["kind"] for item in before_release] == ["goal"]
+    assert not any(item["kind"] in {"task", "goal_note"} for item in transcript.read())
+    assert all("check the appendix" not in prompt for _, prompt in calls)
+    assert goal_result(transcript)["meta"]["undelivered_notes"] == 0
+
+
+def test_tui_refuses_a_credential_shaped_goal_note_without_logging_or_delivering_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_token = "ghp_" + "x" * 36
+    assert module.credential_kind(fake_token) == "github_token"
+    text = "Do not record " + fake_token
+    before_release, transcript, calls = run_tui_submission_during_goal(
+        tmp_path,
+        monkeypatch,
+        text,
+        rounds=2,
+        expected_status="payload contains a credential-shaped token (github_token); refused",
+    )
+
+    assert [item["kind"] for item in before_release] == ["goal"]
+    assert not any(item["kind"] == "goal_note" for item in transcript.read())
+    assert fake_token not in transcript.path.read_text()
+    assert all(fake_token not in prompt for _, prompt in calls)
+    assert goal_result(transcript)["meta"]["undelivered_notes"] == 0
+
+
 def test_tui_refuses_goal_commands_while_an_ordinary_delivery_drains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

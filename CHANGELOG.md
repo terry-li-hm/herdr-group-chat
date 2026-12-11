@@ -4,6 +4,7 @@ All notable changes to this project are documented here.
 
 ### Unreleased
 
+- **Queue human messages during `/goal`.** The room logs plain text immediately and sends it verbatim to all participants in the next round. If the goal stops first, the result reports how many messages were logged but not delivered.
 - **Remove the Herdr plugin.** The plugin manifest, the `new-room` launcher, the `release-smoke` harness, `RELEASING.md`, the experimental `orca-group-chat` adapter, the `prototypes/pi-tui` frontend and their tests are gone from main; tag `v0.15.0` still installs them. CI now lints and checks `hc-group-chat` in their place.
 - Add the experimental `hc-group-chat` adapter for roster-driven herdr-core rooms with persistent Pi and Claude seats and local oneshot commands.
 
