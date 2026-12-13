@@ -14,6 +14,7 @@ from collections.abc import Callable
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -969,6 +970,31 @@ def test_lane_view_uses_fixed_headers_and_one_shared_scroll_offset() -> None:
     assert "latest claude" in "\n".join(latest)
     assert "first question" in "\n".join(older)
     assert latest != older
+
+
+def test_lane_draw_keeps_latest_replies_aligned_at_bottom_of_uneven_lanes(tmp_path: Path) -> None:
+    screen = Mock()
+    screen.getmaxyx.return_value = (8, 49)
+    with Transcript(tmp_path, "demo") as transcript:
+        transcript.append("human", ["all"], "When?")
+        transcript.append("zoe", ["human"], "Monday.")
+        transcript.append("pi", ["human"], "Tuesday.\nCorrection follows.")
+        transcript.append("pi", ["human"], "Wednesday.")
+
+        draw_tui(
+            screen,
+            transcript,
+            "demo",
+            "draft",
+            "ready",
+            ("pi", "zoe"),
+            view="lanes",
+            scroll_offset=0,
+        )
+
+    rows = [call.args[2] for call in screen.addnstr.call_args_list]
+    columns = [row.partition("|") for row in rows]
+    assert any("Wednesday." in left and "Monday." in right for left, _, right in columns), rows
 
 
 @pytest.mark.parametrize("height", [3, 4, 5])
