@@ -544,7 +544,7 @@ class HcClient:
                     timeout = self.seats[handle].timeout_ms
                     detail = f"{handle} startup reply timed out after {timeout} ms"
                     if last_status.get(handle) == "blocked":
-                        detail += "; last seen blocked, needs Terry in its pane"
+                        detail += "; last seen blocked; check its pane"
                     self._startup_failed(handle, detail)
 
         while pending:
@@ -633,7 +633,7 @@ class HcClient:
             if left <= 0:
                 detail = f"{seat.handle} turn timed out after {timeout} ms"
                 if last_status == "blocked":
-                    detail += "; last seen blocked, needs Terry in its pane"
+                    detail += "; last seen blocked; check its pane"
                 raise ChatError(detail)
             return left
 

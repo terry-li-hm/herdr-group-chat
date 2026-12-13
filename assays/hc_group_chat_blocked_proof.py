@@ -168,9 +168,7 @@ def main() -> int:
         else f"unexpected return {timed_out!r}"
     )
     print(f"timeout: {result} notices={len(timeout_rows)}")
-    expected = (
-        f"fable turn timed out after {TIMEOUT_MS} ms; last seen blocked, needs Terry in its pane"
-    )
+    expected = f"fable turn timed out after {TIMEOUT_MS} ms; last seen blocked; check its pane"
     timeout_ok = isinstance(timed_out, adapter.ChatError) and str(timed_out) == expected
     if not timeout_ok:
         print(f"timeout: expected ChatError: {expected}")

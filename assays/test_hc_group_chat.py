@@ -367,7 +367,7 @@ def test_startup_timeout_reports_only_the_last_seen_status(connection, final_sta
     assert client.live_targets() == {"astra", "neon"}
     detail = "fable startup reply timed out after 1050 ms"
     if final_status == "blocked":
-        detail += "; last seen blocked, needs Terry in its pane"
+        detail += "; last seen blocked; check its pane"
     assert [row["body"] for row in transcript.read()] == [
         "astra ready: Pi is ready",
         "fable shows a dialog at startup; the room keeps waiting",
@@ -510,7 +510,7 @@ def test_persistent_turn_timeout_reports_only_the_last_seen_status(connection, f
     )
     detail = "fable turn timed out after 1050 ms"
     if final_status == "blocked":
-        detail += "; last seen blocked, needs Terry in its pane"
+        detail += "; last seen blocked; check its pane"
     with pytest.raises(adapter.ChatError) as caught:
         client.turn("fable", PROMPT)
     assert str(caught.value) == detail
