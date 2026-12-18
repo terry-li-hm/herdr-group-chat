@@ -2072,7 +2072,7 @@ SIGNAL_KIND_NAMES: Mapping[str, str] = {
 # Kinds excluded from ordinary prompts. Goal notes are delivered only through
 # the next goal round's queue; the other kinds are journal events for the human.
 AGENT_HIDDEN_KINDS: frozenset[str] = frozenset(
-    {*SIGNAL_KIND_NAMES, "hint", "intent", "minutes", "goal_result", "goal_note"}
+    {*SIGNAL_KIND_NAMES, "hint", "intent", "minutes", "goal_result", "goal_note", "advice_status"}
 )
 
 
@@ -3291,9 +3291,15 @@ class GroupChat:
         synthesizer: str = "pi",
         agent_timeouts: dict[str, int] | None = None,
         host_label: str = "Herdr",
+        default_mode: Literal["chat", "advice"] = "chat",
+        advice_max_followups: int = advice_mode.DEFAULT_MAX_FOLLOWUP_ROUNDS,
     ) -> None:
         if max_turns < 1:
             raise ChatError("max turns must be positive")
+        if default_mode not in ("chat", "advice"):
+            raise ChatError(f"unknown default mode: {default_mode}")
+        if advice_max_followups < 0:
+            raise ChatError("advice max follow-ups must be non-negative")
         self.transcript = transcript
         self.agents = agents
         self.client = client
@@ -3310,6 +3316,8 @@ class GroupChat:
         self.synthesizer = synthesizer
         self.agent_timeouts = dict(agent_timeouts or {})
         self.host_label = host_label
+        self.default_mode: Literal["chat", "advice"] = default_mode
+        self.advice_max_followups = advice_max_followups
         self.transcript.prune_turns()
 
     def _ensure_live(self, names: Sequence[str]) -> None:
@@ -3641,7 +3649,7 @@ class GroupChat:
             return created
 
     def plan_advice(self, text: str) -> ReviewRound:
-        """Build one live advice round: blind pass, convergence check, optional single exchange."""
+        """Build one live advice round: blind pass then sequential comment-or-pass follow-ups."""
         try:
             spec = advice_mode.parse_advice_command(text, tuple(self.agents))
         except advice_mode.AdviceError as error:
@@ -3649,7 +3657,6 @@ class GroupChat:
         reviewers = spec.recipients[: self.max_turns]
         if len(reviewers) < 2:
             raise ChatError("Advice mode needs at least two participants")
-        required = tuple(dict.fromkeys((*reviewers, self.synthesizer)))
         return ReviewRound(
             id=uuid.uuid4().hex,
             question=spec.question,
@@ -3657,7 +3664,7 @@ class GroupChat:
             synthesizer=self.synthesizer,
             prompts={},
             question_seq=None,
-            states={agent: "queued" for agent in required},
+            states={agent: "queued" for agent in reviewers},
             mode="advice",
         )
 
@@ -3674,9 +3681,22 @@ class GroupChat:
         review: ReviewRound,
         on_state: Callable[[str, str], None] | None = None,
     ) -> ReviewRound:
-        """Run blind advice, check convergence, and hold one exchange only on divergence."""
-        required = tuple(dict.fromkeys((*review.reviewers, review.synthesizer)))
-        self._ensure_live(required)
+        """Run blind parallel advice, then freshness-gated sequential comment-or-pass follow-ups."""
+        self._ensure_live(review.reviewers)
+        prior_messages = self.transcript.read()
+        prior_cursors = self.transcript.cursors()
+        prior_unread: dict[str, str] = {}
+        for seat in review.reviewers:
+            cursor = prior_cursors.get(seat, 0)
+            unseen = [
+                item
+                for item in prior_messages
+                if item["seq"] > cursor
+                and item.get("sender") != seat
+                and message_visible_to_agent(item, seat)
+            ]
+            prior_unread[seat] = format_context(unseen) if unseen else ""
+
         with review.lock:
             if review.cancel_event.is_set():
                 return review
@@ -3689,14 +3709,22 @@ class GroupChat:
             )
             review.question_seq = question_item["seq"]
 
-        def run_parallel_pass(
-            seats: tuple[str, ...],
-            prompts: dict[str, str],
-            *,
-            kind: str,
-            phase_label: str,
-        ) -> dict[str, str]:
+        thread_seq_to_transcript_seq: dict[int, int] = {}
+
+        def do_blind(seats: tuple[str, ...]) -> dict[str, str]:
+            prompts = {
+                seat: advice_mode.build_advice_blind_prompt(
+                    seat,
+                    review.question,
+                    uuid.uuid4().hex,
+                    seats,
+                    self.host_label,
+                    prior_context=prior_unread.get(seat, ""),
+                )
+                for seat in seats
+            }
             replies: dict[str, str] = {}
+            reply_seqs: dict[str, int] = {}
             for seat in seats:
                 self._set_review_state(review, seat, "queued", on_state)
 
@@ -3717,7 +3745,7 @@ class GroupChat:
                     self.transcript.append(
                         "system",
                         ("human",),
-                        f"@{seat} {phase_label} failed: {error}",
+                        f"@{seat} advice failed: {error}",
                         kind="advice_status",
                         round_id=review.id,
                     )
@@ -3738,7 +3766,7 @@ class GroupChat:
                         self.transcript.append(
                             "system",
                             ("human",),
-                            f"@{seat} {phase_label} is blocked in {self.host_label}.",
+                            f"@{seat} advice is blocked in {self.host_label}.",
                             kind="advice_status",
                             round_id=review.id,
                         )
@@ -3747,184 +3775,161 @@ class GroupChat:
                         self._set_review_state(review, seat, "failed", on_state)
                         continue
                     replies[seat] = reply.strip()
-                    self.transcript.append(
+                    item = self.transcript.append(
                         seat,
                         ("human",),
                         replies[seat],
-                        kind=kind,
+                        kind="advice_blind",
                         round_id=review.id,
                     )
+                    reply_seqs[seat] = item["seq"]
+                    if review.question_seq is not None:
+                        self.transcript.advance_cursor(seat, review.question_seq)
                     self._set_review_state(review, seat, "done", on_state)
-            return replies
 
-        def run_synthesizer_pass(
-            synthesizer: str,
-            prompt: str,
-            *,
-            kind: str,
-            phase_label: str,
-            record_reply: bool,
-        ) -> str:
-            if not self._begin_review_call(review, synthesizer, "synthesizing", on_state):
-                return ""
-            try:
-                status, reply = self.client.turn(
-                    self.agents[synthesizer],
-                    prompt,
-                    self._timeout_for(synthesizer),
-                    review.cancel_event,
-                    agent_label=synthesizer,
-                )
-            except ChatError as error:
-                state = "cancelled" if review.cancel_event.is_set() else failure_state(error)
-                self._set_review_state(review, synthesizer, state, on_state)
-                self.transcript.append(
-                    "system",
-                    ("human",),
-                    f"@{synthesizer} {phase_label} failed: {error}",
-                    kind="advice_status",
-                    round_id=review.id,
-                )
-                return ""
-            if review.cancel_event.is_set():
-                self._set_review_state(review, synthesizer, "cancelled", on_state)
-                return ""
-            if status == "blocked":
-                self._set_review_state(review, synthesizer, "blocked", on_state)
-                self.transcript.append(
-                    "system",
-                    ("human",),
-                    f"@{synthesizer} {phase_label} is blocked in {self.host_label}.",
-                    kind="advice_status",
-                    round_id=review.id,
-                )
-                return ""
-            cleaned = reply.strip()
-            if not cleaned:
-                self._set_review_state(review, synthesizer, "failed", on_state)
-                return ""
-            if record_reply:
-                self.transcript.append(
-                    synthesizer,
-                    ("human",),
-                    cleaned,
-                    kind=kind,
-                    round_id=review.id,
-                )
-            self._set_review_state(review, synthesizer, "done", on_state)
-            return cleaned
-
-        def do_blind(seats: tuple[str, ...]) -> dict[str, str]:
-            prompts = {
-                seat: advice_mode.build_advice_blind_prompt(
-                    seat, review.question, uuid.uuid4().hex, seats, self.host_label
-                )
-                for seat in seats
-            }
-            replies = run_parallel_pass(seats, prompts, kind="advice_blind", phase_label="advice")
+            active_seats = [seat for seat in seats if seat in replies]
+            for index, seat in enumerate(active_seats, 1):
+                thread_seq_to_transcript_seq[index] = reply_seqs[seat]
             with review.lock:
                 review.responses.update(replies)
             return replies
 
-        def do_check(synthesizer: str, blind_replies: Mapping[str, str]) -> str:
-            prompt = advice_mode.build_advice_check_prompt(
-                synthesizer,
+        def do_followup(
+            seat: str,
+            messages: tuple[advice_mode.AdviceMessage, ...],
+            unread_after_seq: int,
+            round_index: int,
+        ) -> str | None:
+            prompt = advice_mode.build_advice_followup_prompt(
+                seat,
                 review.question,
-                review.reviewers,
-                blind_replies,
+                messages,
+                unread_after_seq,
                 uuid.uuid4().hex,
+                review.reviewers,
                 self.host_label,
+                followup_round=round_index,
+                max_followup_rounds=self.advice_max_followups,
             )
-            return run_synthesizer_pass(
-                synthesizer,
-                prompt,
-                kind="advice_check",
-                phase_label="convergence check",
-                record_reply=False,
-            )
-
-        def do_exchange(
-            active: tuple[str, ...], blind_replies: Mapping[str, str], divergence: str
-        ) -> dict[str, str]:
-            body = (
-                f"Divergence check:\n{divergence}"
-                if divergence
-                else "Divergence check: seats differ; running one exchange."
-            )
-            self.transcript.append(
-                review.synthesizer,
-                ("human",),
-                body,
-                kind="advice_divergence",
-                round_id=review.id,
-            )
-            prompts = {
-                seat: advice_mode.build_advice_exchange_prompt(
-                    seat,
-                    review.question,
-                    blind_replies,
-                    divergence,
-                    uuid.uuid4().hex,
-                    active,
-                    self.host_label,
+            if not self._begin_review_call(review, seat, "working", on_state):
+                return None
+            try:
+                status, reply = self.client.turn(
+                    self.agents[seat],
+                    prompt,
+                    self._timeout_for(seat),
+                    review.cancel_event,
+                    agent_label=seat,
                 )
-                for seat in active
-            }
-            return run_parallel_pass(
-                active, prompts, kind="advice_exchange", phase_label="advice exchange"
-            )
+            except ChatError as error:
+                state = "cancelled" if review.cancel_event.is_set() else failure_state(error)
+                self._set_review_state(review, seat, state, on_state)
+                self.transcript.append(
+                    "system",
+                    ("human",),
+                    f"@{seat} follow-up failed: {error}",
+                    kind="advice_status",
+                    round_id=review.id,
+                )
+                return None
+            if review.cancel_event.is_set() or status == "cancelled":
+                self._set_review_state(review, seat, "cancelled", on_state)
+                return None
+            if status == "blocked":
+                self._set_review_state(review, seat, "blocked", on_state)
+                self.transcript.append(
+                    "system",
+                    ("human",),
+                    f"@{seat} follow-up is blocked in {self.host_label}.",
+                    kind="advice_status",
+                    round_id=review.id,
+                )
+                return None
+            if status != "done":
+                self._set_review_state(review, seat, "failed", on_state)
+                return None
+            return reply.strip()
 
-        def do_final(
-            synthesizer: str,
-            blind_replies: Mapping[str, str],
-            exchange_replies: Mapping[str, str],
-        ) -> str:
-            prompt = advice_mode.build_advice_final_prompt(
-                synthesizer,
-                review.question,
-                review.reviewers,
-                blind_replies,
-                exchange_replies,
-                uuid.uuid4().hex,
-                self.host_label,
-            )
-            return run_synthesizer_pass(
-                synthesizer,
-                prompt,
-                kind="advice_final",
-                phase_label="advice summary",
-                record_reply=True,
-            )
+        def on_followup_decision(
+            seat: str,
+            decision: advice_mode.FollowupDecision,
+            posted: advice_mode.AdviceMessage | None,
+            snapshot_seq: int,
+            round_index: int,
+        ) -> None:
+            if decision.action == "comment" and posted is not None:
+                item = self.transcript.append(
+                    seat,
+                    ("human",),
+                    decision.body,
+                    kind="advice_followup",
+                    round_id=review.id,
+                    meta={"followup_round": round_index},
+                )
+                thread_seq_to_transcript_seq[posted.seq] = item["seq"]
+                self.transcript.advance_cursor(seat, item["seq"])
+                self._set_review_state(review, seat, "done", on_state)
+            else:
+                seen_transcript_seq = thread_seq_to_transcript_seq.get(
+                    snapshot_seq, review.question_seq or 0
+                )
+                if seen_transcript_seq > 0:
+                    self.transcript.advance_cursor(seat, seen_transcript_seq)
+                self._set_review_state(review, seat, "passed", on_state)
 
         result = advice_mode.run_advice_round(
             review.question,
             review.reviewers,
-            review.synthesizer,
             run_blind=do_blind,
-            run_check=do_check,
-            run_exchange=do_exchange,
-            run_final=do_final,
+            run_followup=do_followup,
+            max_followup_rounds=self.advice_max_followups,
             is_cancelled=review.cancel_event.is_set,
+            on_followup_decision=on_followup_decision,
         )
         with review.lock:
             review.terminal_outcome = result.status
-            review.synthesis = result.final_summary
-        if result.status == "aligned":
-            summary = result.final_summary or "Seats aligned."
+            review.synthesis = None
+        meta = {
+            "status": result.status,
+            "rounds_run": result.rounds_run,
+            "followup_count": len(result.followup_messages),
+            "passed_seats": list(result.passed_seats),
+            "duplicates_held": result.duplicates_held,
+        }
+        if result.status == "settled":
+            count = len(result.followup_messages)
+            body = (
+                f"Advice settled after {count} follow-up{'s' if count != 1 else ''}; "
+                "no further comments."
+                if count
+                else "Advice settled after initial replies; no seat had anything further to add."
+            )
             self.transcript.append(
-                review.synthesizer,
+                "system",
                 ("human",),
-                f"Aligned:\n{summary}",
-                kind="advice_aligned",
+                body,
+                kind="advice_status",
                 round_id=review.id,
+                meta=meta,
+            )
+        elif result.status == "capped":
+            self.transcript.append(
+                "system",
+                ("human",),
+                f"Advice paused at follow-up cap ({self.advice_max_followups} rounds); "
+                "ask a follow-up to continue.",
+                kind="advice_status",
+                round_id=review.id,
+                meta=meta,
             )
         elif result.status == "shortfall":
             self.transcript.append(
                 "system",
                 ("human",),
-                "Advice stopped: at least two blind replies are required; exchange skipped.",
+                "Advice stopped: at least two initial replies are required.",
                 kind="advice_status",
                 round_id=review.id,
+                meta=meta,
             )
         elif result.status == "cancelled":
             self.transcript.append(
@@ -3933,6 +3938,7 @@ class GroupChat:
                 "Advice cancelled locally; participants may continue working.",
                 kind="advice_status",
                 round_id=review.id,
+                meta=meta,
             )
         return review
 
@@ -6106,11 +6112,11 @@ def inbox_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 "refused",
             }:
                 kept.append(item)
-        elif kind in {"review_status", "goal_status"}:
+        elif kind in {"review_status", "goal_status", "advice_status"}:
             body = _message_body(item).lower()
             if any(marker in body for marker in attention_markers):
                 kept.append(item)
-        elif kind == "message":
+        elif kind in {"message", "advice_blind", "advice_followup"}:
             kept.append(item)
     return kept
 
@@ -6691,6 +6697,17 @@ class ReviewController:
                 notice = f"{label} cancelled locally; participants may continue working."
             elif failure_notice is not None:
                 notice = failure_notice
+            elif review.mode == "advice" and terminal_outcome is not None:
+                if terminal_outcome == "settled":
+                    notice = "Advice settled."
+                elif terminal_outcome == "capped":
+                    notice = "Advice paused at follow-up cap."
+                elif terminal_outcome == "shortfall":
+                    notice = "Advice stopped (shortfall)."
+                elif terminal_outcome == "cancelled":
+                    notice = "Advice cancelled locally; participants may continue working."
+                else:
+                    notice = f"Advice {terminal_outcome.replace('_', ' ')}."
             elif review.mode == "minutes" and review.synthesis:
                 # The minutes line naming the written path and covered seq
                 # range is the outcome the human needs; repeat it verbatim.
@@ -6727,7 +6744,7 @@ class ReviewController:
             review = self.chat.plan_advice(text)
             self._launch(lambda: self.chat.execute_advice(review, self._on_state), review)
         reviewers = ", @".join(review.reviewers)
-        return f"Advice started with @{reviewers}; @{review.synthesizer} checks alignment."
+        return f"Advice started with @{reviewers}."
 
     def start(self, text: str) -> str:
         with self._lock:
@@ -6864,13 +6881,21 @@ class ReviewController:
         with self._lock:
             if self._active is None:
                 if self._cancel_pending and self._thread is not None and self._thread.is_alive():
-                    order = tuple(dict.fromkeys((*self._last.reviewers, self._last.synthesizer)))
+                    order = (
+                        self._last.reviewers
+                        if self._last.mode == "advice"
+                        else tuple(dict.fromkeys((*self._last.reviewers, self._last.synthesizer)))
+                    )
                     prefix = self._last.mode.title()
                     labels = [f"@{name} {self._states.get(name, 'queued')}" for name in order]
                     return f"{prefix}: " + " · ".join(labels)
                 return self._notice
             review = self._active
-            order = tuple(dict.fromkeys((*review.reviewers, review.synthesizer)))
+            order = (
+                review.reviewers
+                if review.mode == "advice"
+                else tuple(dict.fromkeys((*review.reviewers, review.synthesizer)))
+            )
             labels = [f"@{name} {self._states.get(name, 'queued')}" for name in order]
             if isinstance(review, GoalRound):
                 return f"goal r{review.current_round}/{review.rounds_cap} · " + " · ".join(labels)
@@ -6917,6 +6942,8 @@ class ReviewController:
         with self._lock:
             if isinstance(self._active, GoalRound):
                 return "A goal is running; use /cancel or wait before sending."
+            if self._active is not None and self._active.mode == "advice":
+                return "An advice round is running; use /cancel or wait before sending."
         return "A council round is running; use /cancel or wait before sending."
 
     def clear_notice(self) -> None:
@@ -6964,9 +6991,10 @@ def participant_status(chat: GroupChat, prefix: str = "") -> str:
 def focus_label(chat: GroupChat) -> str:
     """Render where the next plain message goes."""
     focus = chat.focus()
-    if focus == tuple(chat.agents):
-        return "To: @all"
-    return "To: @" + ",@".join(focus)
+    target = "To: @all" if focus == tuple(chat.agents) else "To: @" + ",@".join(focus)
+    if getattr(chat, "default_mode", "chat") == "advice":
+        return f"Advice · {target}"
+    return target
 
 
 def layout_usage() -> str:
@@ -7071,10 +7099,28 @@ def handle_local_command(
             state = "on" if chat.transcript.intent_enabled() else "off"
             return f"Intent front door is {state}."
         return "Usage: /intent on|off|status"
+    if stripped == "/mode" or stripped.startswith("/mode "):
+        argument = stripped.removeprefix("/mode").strip().lower()
+        if argument in {"advice", "chat"}:
+            chat.default_mode = argument  # type: ignore[assignment]
+            detail = (
+                "plain questions run advice rounds"
+                if argument == "advice"
+                else "plain messages use ordinary delivery"
+            )
+            return f"Room mode set to {argument} ({detail})."
+        if argument in {"", "status"}:
+            detail = (
+                "plain questions run advice rounds"
+                if chat.default_mode == "advice"
+                else "plain messages use ordinary delivery"
+            )
+            return f"Room mode is {chat.default_mode} ({detail})."
+        return "Usage: /mode advice|chat|status"
     if stripped == "/help":
         return (
             "Commands: /task @agent[,@agent] INSTRUCTION · /advise [@agents] QUESTION · "
-            "/review [@agents] QUESTION · "
+            "/mode advice|chat|status · /review [@agents] QUESTION · "
             "/anneal @author,@critic QUESTION · /consensus [@agents] QUESTION · "
             "/goal [@agents] OBJECTIVE [--rounds N] [--budget MINUTES] · "
             "/retry <agent|synthesis> · /cancel · /agents · /intent on|off|status · "
@@ -7703,7 +7749,14 @@ def _run_tui_loop(
                 buffer = pending_intent.command
                 pending_intent = None
                 status_override = None
-            elif chat.transcript.intent_enabled() and not buffer.lstrip().startswith("/"):
+            elif (
+                chat.transcript.intent_enabled()
+                and not buffer.lstrip().startswith("/")
+                and not (
+                    getattr(chat, "default_mode", "chat") == "advice"
+                    and advice_mode.should_route_plain_to_advice(buffer, participants)
+                )
+            ):
                 proposal = resolve_intent(buffer, participants)
                 if proposal is not None:
                     pending_intent = proposal
@@ -7760,6 +7813,18 @@ def _run_tui_loop(
                 status_override = "independent"
                 buffer = ""
                 continue
+            if getattr(
+                chat, "default_mode", "chat"
+            ) == "advice" and advice_mode.should_route_plain_to_advice(buffer, participants):
+                try:
+                    status = reviews.start_advice(buffer)
+                    status_override = None
+                except ChatError as error:
+                    status = str(error)
+                    status_override = "independent"
+                buffer = ""
+                scroll_offset = 0
+                continue
             task_text = buffer.strip()
             is_task = task_text == "/task" or task_text.startswith("/task ")
             try:
@@ -7801,6 +7866,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--room", default=os.environ.get(ROOM_ENV, "cockpit"))
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--max-turns", type=int, default=4)
+    parser.add_argument("--default-mode", choices=("chat", "advice"), default="chat")
+    parser.add_argument(
+        "--advice-max-followups",
+        type=int,
+        default=advice_mode.DEFAULT_MAX_FOLLOWUP_ROUNDS,
+    )
     parser.add_argument("--timeout-ms", type=int, default=600_000)
     parser.add_argument("--agent", action="append", default=[], metavar="NAME=TARGET")
     parser.add_argument(
@@ -7891,6 +7962,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             room_tab_id=os.environ.get(ROOM_TAB_ENV, "").strip(),
             synthesizer=synthesizer,
             agent_timeouts=agent_timeouts,
+            default_mode=args.default_mode,
+            advice_max_followups=args.advice_max_followups,
         )
         # A room process under Herdr knows the plugin state directory; a plain
         # terminal does not, so mark the live room in the default directory
@@ -7965,7 +8038,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chat.minutes(target or None)
                 created = transcript.read()[before:]
             else:
-                created = chat.dispatch(args.once)
+                if getattr(
+                    chat, "default_mode", "chat"
+                ) == "advice" and advice_mode.should_route_plain_to_advice(
+                    args.once, tuple(chat.agents)
+                ):
+                    chat.advise(args.once)
+                    created = transcript.read()[before:]
+                else:
+                    created = chat.dispatch(args.once)
             for item in created:
                 sender = terminal_safe_text(str(item["sender"]))
                 body = terminal_safe_text(str(item["body"]))

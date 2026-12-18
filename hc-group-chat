@@ -72,6 +72,8 @@ class Roster:
     synthesizer: str
     receipt: str
     seats: tuple[Seat, ...]
+    default_mode: str = "chat"
+    advice_max_followups: int | None = None
 
 
 @contextmanager
@@ -183,7 +185,19 @@ def load_roster(path: Path) -> Roster:
         raise ChatError(f"invalid roster: {error}") from error
     if not isinstance(obj, dict):
         raise ChatError("roster must be a JSON object")
-    _check_fields(obj, {"version", "room", "seats", "synthesizer", "receipt"}, "roster")
+    _check_fields(
+        obj,
+        {
+            "version",
+            "room",
+            "seats",
+            "synthesizer",
+            "receipt",
+            "default_mode",
+            "advice_max_followups",
+        },
+        "roster",
+    )
     if type(obj.get("version")) is not int or obj["version"] != 1:
         raise ChatError("roster.version must be 1")
     room = obj.get("room")
@@ -207,7 +221,15 @@ def load_roster(path: Path) -> Roster:
         or ("\n" in receipt or "\r" in receipt or core.credential_kind(receipt) is not None)
     ):
         raise ChatError("roster.receipt must be a one-line non-secret summary")
-    return Roster(room, synthesizer, receipt, seats)
+    default_mode = obj.get("default_mode", "chat")
+    if default_mode not in ("chat", "advice"):
+        raise ChatError("roster.default_mode must be chat or advice")
+    advice_max_followups = obj.get("advice_max_followups")
+    if advice_max_followups is not None and (
+        type(advice_max_followups) is not int or advice_max_followups < 0
+    ):
+        raise ChatError("roster.advice_max_followups must be a non-negative integer")
+    return Roster(room, synthesizer, receipt, seats, default_mode, advice_max_followups)
 
 
 @dataclass(frozen=True)
@@ -809,6 +831,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--council-export", type=Path)
     parser.add_argument("--agent-timeout", action="append", default=[], metavar="NAME=MS")
     parser.add_argument("--max-turns", type=int, default=4)
+    parser.add_argument("--default-mode", choices=("chat", "advice"), default=None)
+    parser.add_argument("--advice-max-followups", type=int, default=None)
     parser.add_argument("--inline-prompts", action="store_true")
     return parser
 
@@ -850,6 +874,12 @@ def _once(chat: core.GroupChat, text: str) -> None:
         chat.goal(text)
     elif command == "/minutes":
         chat.minutes(rest.strip() or None)
+    elif (
+        getattr(chat, "default_mode", "chat") == "advice"
+        and command != "/task"
+        and core.advice_mode.should_route_plain_to_advice(text, tuple(chat.agents))
+    ):
+        chat.advise(text)
     else:
         created = chat.dispatch(text, task=command == "/task")
         for item in created:
@@ -919,6 +949,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ChatError(
                         f"synthesizer @{roster.synthesizer} unavailable; see the room transcript"
                     )
+                default_mode = args.default_mode or roster.default_mode
+                advice_max_followups = (
+                    args.advice_max_followups
+                    if args.advice_max_followups is not None
+                    else roster.advice_max_followups
+                )
                 chat = core.GroupChat(
                     transcript,
                     agents,
@@ -927,6 +963,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     synthesizer=roster.synthesizer,
                     agent_timeouts=timeouts,
                     host_label="herdr-core",
+                    default_mode=default_mode,
+                    advice_max_followups=(
+                        advice_max_followups
+                        if advice_max_followups is not None
+                        else core.advice_mode.DEFAULT_MAX_FOLLOWUP_ROUNDS
+                    ),
                 )
             except ChatError as error:
                 if status_reporter is not None:
