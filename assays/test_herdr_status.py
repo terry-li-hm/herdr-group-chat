@@ -208,8 +208,7 @@ def test_run_tui_emits_osc7501_lifecycle_for_delivery_and_exit(
     assert "done" in states
     assert states[-1] == "clear"
     assert all(
-        record["app"] == "herdr-group-chat" and record["title"] == "adv-tui"
-        for record in osc[:-1]
+        record["app"] == "herdr-group-chat" and record["title"] == "adv-tui" for record in osc[:-1]
     )
 
 

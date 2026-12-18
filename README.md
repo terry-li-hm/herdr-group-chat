@@ -85,6 +85,8 @@ answer can influence another. Mentions select reviewers; without mentions, all
 participants review. Pi synthesizes by default.
 
 ```text
+/advise What should we watch out for in this rollout?
+/mode advice
 /review Review this email draft and recommend the final wording.
 /review @claude,@codex Challenge this architecture.
 /anneal @pi,@claude Harden this plan.
@@ -93,6 +95,17 @@ participants review. Pi synthesizes by default.
 /retry claude
 /retry synthesis
 ```
+
+Use `/advise [@agents] QUESTION` for a live multi-model advice round: addressed
+seats answer in a blind parallel first pass carrying earlier unread room
+messages, then take sequential freshness-gated comment-or-pass follow-up turns
+(default cap three cycles via `--advice-max-followups`, quiet `PASS`, and
+deterministic suppression of verbatim peer duplicates) until every active seat
+has seen the latest message and passed. Switch a room's plain-message routing
+live with `/mode advice` or `/mode chat` (or start with `--default-mode advice`
+or `"default_mode": "advice"` in a `hc-group-chat` roster): in `advice` mode,
+plain unaddressed questions, `@all`, and multi-seat mentions automatically run
+an advice round, while single-seat mentions stay on direct delivery.
 
 The room stays responsive while ordinary sends and review rounds run. It shows
 each participant as queued, working, blocked, done, failed, timed out,
@@ -432,8 +445,8 @@ Run the focused gate with:
 
 ```bash
 uv run --with pytest pytest -q
-uv run ruff check herdr-group-chat hc-group-chat assays
-uv run ruff format --check herdr-group-chat hc-group-chat assays
+uv run ruff check herdr-group-chat hc-group-chat advice_mode.py herdr_status.py assays
+uv run ruff format --check herdr-group-chat hc-group-chat advice_mode.py herdr_status.py assays
 ```
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting and
@@ -445,8 +458,13 @@ Run `./hc-group-chat --roster roster.json` inside a herdr-core terminal so
 persistent seats become its children. `--once TEXT` runs a single message or
 room command without the TUI. `--show`, `--council-status`, and
 `--council-export PATH` read existing room state without starting seats.
-`HC_BIN` selects the CLI (default `hc`). The adapter never moves focus;
-open a seat manually from the Herdr app.
+`--default-mode {chat,advice}` and `--advice-max-followups N` override the
+roster's optional `default_mode` and `advice_max_followups` fields. While
+running interactively, `herdr-group-chat` and `hc-group-chat` emit native Herdr
+OSC 7501 status updates (`app=herdr-group-chat`, transitioning `working`,
+`idle`, `done`, `error`, and `clear` on exit) so Herdr clients track room state
+directly. `HC_BIN` selects the CLI (default `hc`). The adapter never moves
+focus; open a seat manually from the Herdr app.
 
 The roster specifies executable argv lists, so use only a roster you trust.
 It must be a regular file owned by you and not group- or world-writable

@@ -297,9 +297,7 @@ def run_advice_round(
     run_followup: Callable[[str, tuple[AdviceMessage, ...], int, int], str | None],
     max_followup_rounds: int = DEFAULT_MAX_FOLLOWUP_ROUNDS,
     is_cancelled: Callable[[], bool] | None = None,
-    on_followup_decision: Callable[
-        [str, FollowupDecision, AdviceMessage | None, int, int], None
-    ]
+    on_followup_decision: Callable[[str, FollowupDecision, AdviceMessage | None, int, int], None]
     | None = None,
 ) -> AdviceResult:
     """Run one natural advice round: blind parallel pass then sequential comment-or-pass turns.

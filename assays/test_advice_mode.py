@@ -419,9 +419,7 @@ class GroupChatNaturalAdviceIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Settled round: astra adds one follow-up, opus and neon pass -> stops cleanly.
             settled_client = FakeClient(
-                lambda seat, prompt: (
-                    "Astra adds one caveat." if seat == "astra" else "PASS"
-                )
+                lambda seat, prompt: "Astra adds one caveat." if seat == "astra" else "PASS"
             )
             with core.Transcript(Path(tmp), "advise-settled") as transcript:
                 chat = core.GroupChat(
@@ -464,10 +462,7 @@ class GroupChatNaturalAdviceIntegrationTests(unittest.TestCase):
                 capped_client.calls.clear()
                 second = chat.advise("Second question?")
                 self.assertEqual(second.terminal_outcome, "capped")
-                blind_prompts = {
-                    seat: prompt
-                    for seat, prompt in capped_client.calls[:3]
-                }
+                blind_prompts = {seat: prompt for seat, prompt in capped_client.calls[:3]}
                 # Neon spoke last in round 1 (point 3); astra and opus must receive it in Q2.
                 self.assertIn("neon extra point 3", blind_prompts["astra"])
                 self.assertIn("neon extra point 3", blind_prompts["opus"])
@@ -617,10 +612,7 @@ class GroupChatNaturalAdviceIntegrationTests(unittest.TestCase):
             def read(self):
                 if self._chars:
                     return self._chars.pop(0)
-                if any(
-                    item.get("kind") == "advice_status"
-                    for item in self._transcript.read()
-                ):
+                if any(item.get("kind") == "advice_status" for item in self._transcript.read()):
                     return "\x03"
                 if time.monotonic() > self._deadline:
                     return "\x03"
