@@ -816,11 +816,21 @@ def build_parser() -> argparse.ArgumentParser:
 def _once(chat: core.GroupChat, text: str) -> None:
     before = len(chat.transcript.read())
     command, _, rest = text.strip().partition(" ")
-    if command in ("/review", "/anneal", "/consensus"):
-        usage = {"/review": "[@agents]", "/anneal": "@author,@critic", "/consensus": "[@agents]"}
+    if command in ("/advise", "/review", "/anneal", "/consensus"):
+        usage = {
+            "/advise": "[@agents]",
+            "/review": "[@agents]",
+            "/anneal": "@author,@critic",
+            "/consensus": "[@agents]",
+        }
         if not (question := rest.strip()):
             raise ChatError(f"usage: --once '{command} {usage[command]} QUESTION'")
-        method = {"/review": chat.review, "/anneal": chat.anneal, "/consensus": chat.consensus}
+        method = {
+            "/advise": chat.advise,
+            "/review": chat.review,
+            "/anneal": chat.anneal,
+            "/consensus": chat.consensus,
+        }
         method[command](question)
     elif text.strip() == "/council resume":
         chat.resume_council(

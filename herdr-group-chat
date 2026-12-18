@@ -32,12 +32,23 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote
 
 import regex
 from wcwidth import wcswidth
+
+_ADVICE_PATH = Path(__file__).resolve().with_name("advice_mode.py")
+_advice_loader = SourceFileLoader("herdr_group_chat_advice_mode", str(_ADVICE_PATH))
+_advice_spec = spec_from_loader(_advice_loader.name, _advice_loader)
+if _advice_spec is None:
+    raise RuntimeError(f"cannot load advice_mode module from {_ADVICE_PATH}")
+advice_mode = module_from_spec(_advice_spec)
+sys.modules[_advice_spec.name] = advice_mode
+_advice_loader.exec_module(advice_mode)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -3620,6 +3631,302 @@ class GroupChat:
                         created.append(item)
             return created
 
+    def plan_advice(self, text: str) -> ReviewRound:
+        """Build one live advice round: blind pass, convergence check, optional single exchange."""
+        try:
+            spec = advice_mode.parse_advice_command(text, tuple(self.agents))
+        except advice_mode.AdviceError as error:
+            raise ChatError(str(error)) from error
+        reviewers = spec.recipients[: self.max_turns]
+        if len(reviewers) < 2:
+            raise ChatError("Advice mode needs at least two participants")
+        required = tuple(dict.fromkeys((*reviewers, self.synthesizer)))
+        return ReviewRound(
+            id=uuid.uuid4().hex,
+            question=spec.question,
+            reviewers=reviewers,
+            synthesizer=self.synthesizer,
+            prompts={},
+            question_seq=None,
+            states={agent: "queued" for agent in required},
+            mode="advice",
+        )
+
+    def advise(
+        self,
+        text: str,
+        on_state: Callable[[str, str], None] | None = None,
+    ) -> ReviewRound:
+        """Run one advice round synchronously; the review controller wraps it."""
+        return self.execute_advice(self.plan_advice(text), on_state)
+
+    def execute_advice(
+        self,
+        review: ReviewRound,
+        on_state: Callable[[str, str], None] | None = None,
+    ) -> ReviewRound:
+        """Run blind advice, check convergence, and hold one exchange only on divergence."""
+        required = tuple(dict.fromkeys((*review.reviewers, review.synthesizer)))
+        self._ensure_live(required)
+        with review.lock:
+            if review.cancel_event.is_set():
+                return review
+            question_item = self.transcript.append(
+                "human",
+                review.reviewers,
+                review.question,
+                kind="advice_question",
+                round_id=review.id,
+            )
+            review.question_seq = question_item["seq"]
+
+        def run_parallel_pass(
+            seats: tuple[str, ...],
+            prompts: dict[str, str],
+            *,
+            kind: str,
+            phase_label: str,
+        ) -> dict[str, str]:
+            replies: dict[str, str] = {}
+            for seat in seats:
+                self._set_review_state(review, seat, "queued", on_state)
+
+            def call_seat(seat: str) -> tuple[str, str]:
+                if not self._begin_review_call(review, seat, "working", on_state):
+                    return ("cancelled", "")
+                try:
+                    return self.client.turn(
+                        self.agents[seat],
+                        prompts[seat],
+                        self._timeout_for(seat),
+                        review.cancel_event,
+                        agent_label=seat,
+                    )
+                except ChatError as error:
+                    state = "cancelled" if review.cancel_event.is_set() else failure_state(error)
+                    self._set_review_state(review, seat, state, on_state)
+                    self.transcript.append(
+                        "system",
+                        ("human",),
+                        f"@{seat} {phase_label} failed: {error}",
+                        kind="advice_status",
+                        round_id=review.id,
+                    )
+                    return ("failed", "")
+
+            with ThreadPoolExecutor(
+                max_workers=max(1, len(seats)), thread_name_prefix="hgchat-advice"
+            ) as pool:
+                futures = {pool.submit(call_seat, seat): seat for seat in seats}
+                for future in as_completed(futures):
+                    seat = futures[future]
+                    status, reply = future.result()
+                    if review.cancel_event.is_set() or status == "cancelled":
+                        self._set_review_state(review, seat, "cancelled", on_state)
+                        continue
+                    if status == "blocked":
+                        self._set_review_state(review, seat, "blocked", on_state)
+                        self.transcript.append(
+                            "system",
+                            ("human",),
+                            f"@{seat} {phase_label} is blocked in {self.host_label}.",
+                            kind="advice_status",
+                            round_id=review.id,
+                        )
+                        continue
+                    if status != "done" or not reply.strip():
+                        self._set_review_state(review, seat, "failed", on_state)
+                        continue
+                    replies[seat] = reply.strip()
+                    self.transcript.append(
+                        seat,
+                        ("human",),
+                        replies[seat],
+                        kind=kind,
+                        round_id=review.id,
+                    )
+                    self._set_review_state(review, seat, "done", on_state)
+            return replies
+
+        def run_synthesizer_pass(
+            synthesizer: str,
+            prompt: str,
+            *,
+            kind: str,
+            phase_label: str,
+            record_reply: bool,
+        ) -> str:
+            if not self._begin_review_call(review, synthesizer, "synthesizing", on_state):
+                return ""
+            try:
+                status, reply = self.client.turn(
+                    self.agents[synthesizer],
+                    prompt,
+                    self._timeout_for(synthesizer),
+                    review.cancel_event,
+                    agent_label=synthesizer,
+                )
+            except ChatError as error:
+                state = "cancelled" if review.cancel_event.is_set() else failure_state(error)
+                self._set_review_state(review, synthesizer, state, on_state)
+                self.transcript.append(
+                    "system",
+                    ("human",),
+                    f"@{synthesizer} {phase_label} failed: {error}",
+                    kind="advice_status",
+                    round_id=review.id,
+                )
+                return ""
+            if review.cancel_event.is_set():
+                self._set_review_state(review, synthesizer, "cancelled", on_state)
+                return ""
+            if status == "blocked":
+                self._set_review_state(review, synthesizer, "blocked", on_state)
+                self.transcript.append(
+                    "system",
+                    ("human",),
+                    f"@{synthesizer} {phase_label} is blocked in {self.host_label}.",
+                    kind="advice_status",
+                    round_id=review.id,
+                )
+                return ""
+            cleaned = reply.strip()
+            if not cleaned:
+                self._set_review_state(review, synthesizer, "failed", on_state)
+                return ""
+            if record_reply:
+                self.transcript.append(
+                    synthesizer,
+                    ("human",),
+                    cleaned,
+                    kind=kind,
+                    round_id=review.id,
+                )
+            self._set_review_state(review, synthesizer, "done", on_state)
+            return cleaned
+
+        def do_blind(seats: tuple[str, ...]) -> dict[str, str]:
+            prompts = {
+                seat: advice_mode.build_advice_blind_prompt(
+                    seat, review.question, uuid.uuid4().hex, seats, self.host_label
+                )
+                for seat in seats
+            }
+            replies = run_parallel_pass(seats, prompts, kind="advice_blind", phase_label="advice")
+            with review.lock:
+                review.responses.update(replies)
+            return replies
+
+        def do_check(synthesizer: str, blind_replies: Mapping[str, str]) -> str:
+            prompt = advice_mode.build_advice_check_prompt(
+                synthesizer,
+                review.question,
+                review.reviewers,
+                blind_replies,
+                uuid.uuid4().hex,
+                self.host_label,
+            )
+            return run_synthesizer_pass(
+                synthesizer,
+                prompt,
+                kind="advice_check",
+                phase_label="convergence check",
+                record_reply=False,
+            )
+
+        def do_exchange(
+            active: tuple[str, ...], blind_replies: Mapping[str, str], divergence: str
+        ) -> dict[str, str]:
+            body = (
+                f"Divergence check:\n{divergence}"
+                if divergence
+                else "Divergence check: seats differ; running one exchange."
+            )
+            self.transcript.append(
+                review.synthesizer,
+                ("human",),
+                body,
+                kind="advice_divergence",
+                round_id=review.id,
+            )
+            prompts = {
+                seat: advice_mode.build_advice_exchange_prompt(
+                    seat,
+                    review.question,
+                    blind_replies,
+                    divergence,
+                    uuid.uuid4().hex,
+                    active,
+                    self.host_label,
+                )
+                for seat in active
+            }
+            return run_parallel_pass(
+                active, prompts, kind="advice_exchange", phase_label="advice exchange"
+            )
+
+        def do_final(
+            synthesizer: str,
+            blind_replies: Mapping[str, str],
+            exchange_replies: Mapping[str, str],
+        ) -> str:
+            prompt = advice_mode.build_advice_final_prompt(
+                synthesizer,
+                review.question,
+                review.reviewers,
+                blind_replies,
+                exchange_replies,
+                uuid.uuid4().hex,
+                self.host_label,
+            )
+            return run_synthesizer_pass(
+                synthesizer,
+                prompt,
+                kind="advice_final",
+                phase_label="advice summary",
+                record_reply=True,
+            )
+
+        result = advice_mode.run_advice_round(
+            review.question,
+            review.reviewers,
+            review.synthesizer,
+            run_blind=do_blind,
+            run_check=do_check,
+            run_exchange=do_exchange,
+            run_final=do_final,
+            is_cancelled=review.cancel_event.is_set,
+        )
+        with review.lock:
+            review.terminal_outcome = result.status
+            review.synthesis = result.final_summary
+        if result.status == "aligned":
+            summary = result.final_summary or "Seats aligned."
+            self.transcript.append(
+                review.synthesizer,
+                ("human",),
+                f"Aligned:\n{summary}",
+                kind="advice_aligned",
+                round_id=review.id,
+            )
+        elif result.status == "shortfall":
+            self.transcript.append(
+                "system",
+                ("human",),
+                "Advice stopped: at least two blind replies are required; exchange skipped.",
+                kind="advice_status",
+                round_id=review.id,
+            )
+        elif result.status == "cancelled":
+            self.transcript.append(
+                "system",
+                ("human",),
+                "Advice cancelled locally; participants may continue working.",
+                kind="advice_status",
+                round_id=review.id,
+            )
+        return review
+
     def plan_review(self, text: str) -> ReviewRound:
         route = parse_route(text, tuple(self.agents))
         reviewers = route.recipients[: self.max_turns]
@@ -6124,7 +6431,7 @@ def visible_wrapped_lines(
     return lines[start:end], max_offset
 
 
-MENTION_COMMAND_PREFIXES = ("/review ", "/anneal ", "/consensus ", "/task ", "/goal ")
+MENTION_COMMAND_PREFIXES = ("/advise ", "/review ", "/anneal ", "/consensus ", "/task ", "/goal ")
 MENTION_NAME_RE = re.compile(r"@([a-z0-9_-]+)", re.IGNORECASE)
 
 
@@ -6392,6 +6699,15 @@ class ReviewController:
             daemon=True,
         )
         self._thread.start()
+
+    def start_advice(self, text: str) -> str:
+        with self._lock:
+            if self._active is not None:
+                raise ChatError("a review is already running")
+            review = self.chat.plan_advice(text)
+            self._launch(lambda: self.chat.execute_advice(review, self._on_state), review)
+        reviewers = ", @".join(review.reviewers)
+        return f"Advice started with @{reviewers}; @{review.synthesizer} checks alignment."
 
     def start(self, text: str) -> str:
         with self._lock:
@@ -6733,7 +7049,8 @@ def handle_local_command(
         return "Usage: /intent on|off|status"
     if stripped == "/help":
         return (
-            "Commands: /task @agent[,@agent] INSTRUCTION · /review [@agents] QUESTION · "
+            "Commands: /task @agent[,@agent] INSTRUCTION · /advise [@agents] QUESTION · "
+            "/review [@agents] QUESTION · "
             "/anneal @author,@critic QUESTION · /consensus [@agents] QUESTION · "
             "/goal [@agents] OBJECTIVE [--rounds N] [--budget MINUTES] · "
             "/retry <agent|synthesis> · /cancel · /agents · /intent on|off|status · "
@@ -6762,6 +7079,13 @@ def handle_local_command(
             return "A council round is running; use /cancel or wait before sending."
         target = stripped.removeprefix("/minutes").strip()
         return reviews.start_minutes(target or None)
+    if stripped == "/advise" or stripped.startswith("/advise "):
+        if reviews is None:
+            return "Review control is unavailable."
+        question = stripped.removeprefix("/advise").strip()
+        if not question:
+            return "Usage: /advise [@agent,@agent] QUESTION"
+        return reviews.start_advice(question)
     if stripped == "/review" or stripped.startswith("/review "):
         if reviews is None:
             return "Review control is unavailable."
@@ -7524,7 +7848,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 record_profile_receipt(transcript, receipt)
         if args.once is not None:
             before = len(transcript.read())
-            if args.once.strip() == "/review" or args.once.strip().startswith("/review "):
+            if args.once.strip() == "/advise" or args.once.strip().startswith("/advise "):
+                question = args.once.strip().removeprefix("/advise").strip()
+                if not question:
+                    raise ChatError("usage: --once '/advise [@agents] QUESTION'")
+                chat.advise(question)
+                created = transcript.read()[before:]
+            elif args.once.strip() == "/review" or args.once.strip().startswith("/review "):
                 question = args.once.strip().removeprefix("/review").strip()
                 if not question:
                     raise ChatError("usage: --once '/review [@agents] QUESTION'")
