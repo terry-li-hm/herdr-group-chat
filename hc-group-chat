@@ -891,28 +891,47 @@ def main(argv: Sequence[str] | None = None) -> int:
                 kind="hc_route_receipt",
                 payload={},
             )
-            client = HcClient(
-                roster, transcript, turn_store=None if args.inline_prompts else transcript
-            )
-            client.launch()
-            agents = {
-                seat.handle: seat.handle
-                for seat in roster.seats
-                if seat.handle not in client.unavailable
-            }
-            if roster.synthesizer not in agents:
-                raise ChatError(
-                    f"synthesizer @{roster.synthesizer} unavailable; see the room transcript"
+            status_reporter = (
+                core.herdr_status.HerdrStatusReporter(
+                    room=roster.room,
+                    emit=core.emit_terminal_sequence,
+                    enabled=args.once is None,
                 )
-            chat = core.GroupChat(
-                transcript,
-                agents,
-                client,
-                max_turns=args.max_turns,
-                synthesizer=roster.synthesizer,
-                agent_timeouts=timeouts,
-                host_label="herdr-core",
+                if args.once is None
+                else None
             )
+            if status_reporter is not None:
+                status_reporter.report(
+                    "working",
+                    msg=f"Launching {len(roster.seats)} seats",
+                )
+            try:
+                client = HcClient(
+                    roster, transcript, turn_store=None if args.inline_prompts else transcript
+                )
+                client.launch()
+                agents = {
+                    seat.handle: seat.handle
+                    for seat in roster.seats
+                    if seat.handle not in client.unavailable
+                }
+                if roster.synthesizer not in agents:
+                    raise ChatError(
+                        f"synthesizer @{roster.synthesizer} unavailable; see the room transcript"
+                    )
+                chat = core.GroupChat(
+                    transcript,
+                    agents,
+                    client,
+                    max_turns=args.max_turns,
+                    synthesizer=roster.synthesizer,
+                    agent_timeouts=timeouts,
+                    host_label="herdr-core",
+                )
+            except ChatError as error:
+                if status_reporter is not None:
+                    status_reporter.report("error", msg=str(error))
+                raise
             if args.once is not None:
                 _once(chat, args.once)
             else:
@@ -921,7 +940,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 core.handle_local_command = partial(
                     core.handle_local_command, layout_runner=_refuse_layout
                 )
-                curses.wrapper(core.run_tui, chat, roster.room)
+                curses.wrapper(core.run_tui, chat, roster.room, status_reporter=status_reporter)
         return 0
     except ChatError as error:
         core.terminal_print(f"hc-group-chat: {error}", file=sys.stderr)

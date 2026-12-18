@@ -50,6 +50,15 @@ advice_mode = module_from_spec(_advice_spec)
 sys.modules[_advice_spec.name] = advice_mode
 _advice_loader.exec_module(advice_mode)
 
+_STATUS_PATH = Path(__file__).resolve().with_name("herdr_status.py")
+_status_loader = SourceFileLoader("herdr_group_chat_herdr_status", str(_STATUS_PATH))
+_status_spec = spec_from_loader(_status_loader.name, _status_loader)
+if _status_spec is None:
+    raise RuntimeError(f"cannot load herdr_status module from {_STATUS_PATH}")
+herdr_status = module_from_spec(_status_spec)
+sys.modules[_status_spec.name] = herdr_status
+_status_loader.exec_module(herdr_status)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -6527,6 +6536,7 @@ class DeliveryController:
         self._states: dict[str, str] = {}
         self._order: tuple[str, ...] = ()
         self._notice = ""
+        self._failed = False
 
     def _on_state(self, delivery_event: threading.Event, agent: str, state: str) -> None:
         with self._lock:
@@ -6550,10 +6560,12 @@ class DeliveryController:
             with self._lock:
                 if delivery_event is self._cancel_event and not delivery_event.is_set():
                     self._notice = f"Delivery failed: {error}"
+                    self._failed = True
         except Exception as error:
             with self._lock:
                 if delivery_event is self._cancel_event and not delivery_event.is_set():
                     self._notice = f"Delivery failed unexpectedly: {error}"
+                    self._failed = True
         finally:
             final_notice = ""
             with self._lock:
@@ -6579,6 +6591,10 @@ class DeliveryController:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
+    def last_failed(self) -> bool:
+        with self._lock:
+            return self._failed
+
     def wait(self, timeout: float = 5) -> bool:
         with self._lock:
             thread = self._thread
@@ -6598,6 +6614,7 @@ class DeliveryController:
             self._order = order
             self._states = {agent: "queued" for agent in order}
             self._notice = ""
+            self._failed = False
             self._thread = threading.Thread(
                 target=self._run,
                 args=(text, delivery_event, task),
@@ -6641,6 +6658,7 @@ class ReviewController:
         self._states: dict[str, str] = {}
         self._notice = ""
         self._cancel_pending = False
+        self._failed = False
 
     def _on_state(self, agent: str, state: str) -> None:
         with self._lock:
@@ -6686,12 +6704,14 @@ class ReviewController:
             self._active = None
             self._notice = notice
             self._cancel_pending = False
+            self._failed = failure_notice is not None and not review.cancel_event.is_set()
 
     def _launch(self, action: Callable[[], ReviewRound], review: ReviewRound) -> None:
         self._active = review
         with review.lock:
             self._states = dict(review.states)
         self._notice = ""
+        self._failed = False
         self._thread = threading.Thread(
             target=self._run,
             args=(action, review),
@@ -6835,6 +6855,10 @@ class ReviewController:
     def is_active(self) -> bool:
         with self._lock:
             return self._active is not None
+
+    def last_failed(self) -> bool:
+        with self._lock:
+            return self._failed
 
     def status(self) -> str:
         with self._lock:
@@ -7459,7 +7483,13 @@ def seed_input_history(items: Sequence[Mapping[str, Any]]) -> InputHistory:
     return history
 
 
-def run_tui(screen: curses.window, chat: GroupChat, room: str) -> None:
+def run_tui(
+    screen: curses.window,
+    chat: GroupChat,
+    room: str,
+    *,
+    status_reporter: Any | None = None,
+) -> None:
     # curses.wrapper's start_color() pins pair 0 to white on black unless
     # the terminal's own colours are re-adopted here, before any drawing.
     with suppress(curses.error):
@@ -7468,16 +7498,31 @@ def run_tui(screen: curses.window, chat: GroupChat, room: str) -> None:
     screen.keypad(True)
     screen.timeout(100)
     emit_terminal_sequence(MOUSE_ENABLE_SEQUENCE)
+    if status_reporter is not None:
+        status_reporter.report("idle", msg="Ready.")
     try:
-        _run_tui_loop(screen, MouseAwareKeyReader(screen), chat, room)
+        _run_tui_loop(
+            screen,
+            MouseAwareKeyReader(screen),
+            chat,
+            room,
+            status_reporter=status_reporter,
+        )
     finally:
         # Every exit path, including exceptions propagating out of the loop,
         # leaves the operator's terminal with mouse reporting off again.
+        if status_reporter is not None:
+            status_reporter.clear()
         emit_terminal_sequence(MOUSE_DISABLE_SEQUENCE)
 
 
 def _run_tui_loop(
-    screen: curses.window, keys: MouseAwareKeyReader, chat: GroupChat, room: str
+    screen: curses.window,
+    keys: MouseAwareKeyReader,
+    chat: GroupChat,
+    room: str,
+    *,
+    status_reporter: Any | None = None,
 ) -> None:
     buffer = ""
     scroll_offset = 0
@@ -7487,6 +7532,7 @@ def _run_tui_loop(
     view = "room"
     status = participant_status(chat, "Ready.")
     status_override: Literal["delivery", "independent"] | None = None
+    active_status_source: Literal["delivery", "review"] | None = None
     pending_intent: IntentProposal | None = None
     picker_dismissed_start: int | None = None
     picker_index = 0
@@ -7532,6 +7578,27 @@ def _run_tui_loop(
                 shown_status = review_status
             else:
                 shown_status = f"{focus_label(chat)} · {status}"
+        if status_reporter is not None:
+            delivery_active = deliveries.is_active()
+            review_active = reviews.is_active()
+            if delivery_active:
+                active_status_source = "delivery"
+                status_reporter.sync(True, msg=deliveries.status())
+            elif review_active:
+                active_status_source = "review"
+                status_reporter.sync(True, msg=review_status)
+            else:
+                if active_status_source == "delivery":
+                    status_failed = deliveries.last_failed()
+                    status_msg = deliveries.status() or shown_status
+                elif active_status_source == "review":
+                    status_failed = reviews.last_failed()
+                    status_msg = review_status or shown_status
+                else:
+                    status_failed = False
+                    status_msg = shown_status
+                status_reporter.sync(False, failed=status_failed, msg=status_msg)
+                active_status_source = None
         max_scroll = draw_tui(
             screen,
             chat.transcript,
